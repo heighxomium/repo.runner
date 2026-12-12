@@ -68,15 +68,39 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0 ndk;27.2.12479018 cmake;3.22.1'
 
-      - name: Run Android tests, lint, and debug build
+      # Each invocation can also fail during Gradle setup, configuration, or a
+      # prerequisite task; the phase name is not necessarily the root cause.
+      # Never print or upload these logs from the public repository.
+      - name: Android unit test phase
         working-directory: source
         shell: bash
         run: |
           set -euo pipefail
           chmod +x gradlew
-          if ! ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug \
-              > "$RUNNER_TEMP/repo001-smoke-gradle.log" 2>&1; then
-            echo '::error::Smoke test failed. Gradle output is withheld from public logs; diagnose through a private build path.'
+          if ! ./gradlew --no-daemon :app:testDebugUnitTest > "$RUNNER_TEMP/repo001-unit-test.log" 2>&1; then
+            echo '::error::Android unit test phase failed (possibly during setup or a prerequisite). Details are withheld.'
             exit 1
           fi
-          echo 'Android tests, lint, and debug build passed.'
+          echo 'Android unit test phase passed.'
+
+      - name: Android lint phase
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! ./gradlew --no-daemon :app:lintDebug > "$RUNNER_TEMP/repo001-lint.log" 2>&1; then
+            echo '::error::Android lint phase failed (possibly during setup or a prerequisite). Details are withheld.'
+            exit 1
+          fi
+          echo 'Android lint phase passed.'
+
+      - name: Android debug build phase
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! ./gradlew --no-daemon :app:assembleDebug > "$RUNNER_TEMP/repo001-debug-build.log" 2>&1; then
+            echo '::error::Android debug build phase failed (possibly during setup or a prerequisite). Details are withheld.'
+            exit 1
+          fi
+          echo 'Android debug build phase passed.'
