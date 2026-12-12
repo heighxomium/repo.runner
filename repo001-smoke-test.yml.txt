@@ -1,0 +1,82 @@
+name: repo.001 private build smoke test
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full 40-character commit SHA from repo.001
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo001-smoke-test
+  cancel-in-progress: false
+
+jobs:
+  smoke-test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Validate input and checkout credential
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          GH_ACC: ${{ secrets.GH_ACC }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::source_sha must be a full lowercase 40-character commit SHA.'
+            exit 1
+          fi
+          if [[ -z "$GH_ACC" ]]; then
+            echo '::error::Configure GH_ACC with read access to repo.001.'
+            exit 1
+          fi
+
+      - name: Check out repo.001
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: heighxomium/repo.001
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.GH_ACC }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: source
+
+      - name: Verify checkout
+        working-directory: source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0 ndk;27.2.12479018 cmake;3.22.1'
+
+      - name: Run Android tests, lint, and debug build
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          if ! ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug \
+              > "$RUNNER_TEMP/repo001-smoke-gradle.log" 2>&1; then
+            echo '::error::Smoke test failed. Gradle output is withheld from public logs; diagnose through a private build path.'
+            exit 1
+          fi
+          echo 'Android tests, lint, and debug build passed.'
