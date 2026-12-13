@@ -1,0 +1,257 @@
+name: Build repo.001 APK and publish private release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full 40-character commit SHA from heighxomium/repo.001 main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo001-production-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: repo001-production-release
+    steps:
+      - name: Validate dispatch and source commit
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          GH_TOKEN: ${{ secrets.GH_ORG }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo '::error::Dispatch from repo.runner main.'; exit 1; }
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::source_sha must be a full lowercase 40-character SHA.'; exit 1; }
+          [[ -n "$GH_TOKEN" ]] || { echo '::error::GH_ORG is required to read repo.001.'; exit 1; }
+          status="$(gh api "repos/heighxomium/repo.001/compare/${SOURCE_SHA}...main" --jq .status)"
+          [[ "$status" == ahead || "$status" == identical ]] || { echo '::error::Source SHA is not in repo.001/main history.'; exit 1; }
+
+      - name: Check out private source at requested SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: heighxomium/repo.001
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.GH_ORG }}
+          path: source
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify exact source checkout
+        working-directory: source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          echo 'Checked out requested source commit.'
+
+      - name: Set up Java 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK and native build tools
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0 ndk;27.2.12479018 cmake;3.22.1'
+
+      - name: Ensure Android analyzer tools are installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! sdkmanager --install "cmdline-tools;latest" > "$RUNNER_TEMP/android-tools-install.log" 2>&1; then
+            echo '::error::Android command-line tools installation failed; details withheld.'; exit 1
+          fi
+      - name: Allocate unique release version and Android versionCode
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GH_ORG }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="v.$(date -u +'%Y.%m%d').${RUN_ID}"
+          [[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]
+          git check-ref-format "refs/tags/$VERSION"
+          if gh api "repos/heighxomium/repo.001/git/ref/tags/$VERSION" >/dev/null 2>"$RUNNER_TEMP/tag-query.log"; then
+            echo '::error::Generated release tag already exists.'; exit 1
+          elif ! grep -q 'HTTP 404' "$RUNNER_TEMP/tag-query.log"; then
+            echo '::error::Could not verify whether the generated release tag exists.'; exit 1
+          fi
+          analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+          [[ -x "$analyzer" ]] || { echo '::error::apkanalyzer is required to inspect existing APKs.'; exit 1; }
+          max_code=0
+          index=0
+          if ! gh api --paginate 'repos/heighxomium/repo.001/releases?per_page=100' --jq '.[] | [.tag_name, ([.assets[] | select(.name | endswith(".apk"))] | length)] | @tsv' > "$RUNNER_TEMP/repo001-release-assets.tsv" 2> "$RUNNER_TEMP/releases-api.log"; then
+            echo '::error::Could not list private releases; refusing to guess a versionCode.'; exit 1
+          fi
+          while IFS=$'\t' read -r tag apk_count; do
+            [[ -n "$tag" ]] || continue
+            ((index += 1))
+            (( apk_count > 0 )) || continue
+            dir="$RUNNER_TEMP/repo001-history-$index"
+            mkdir -m 700 "$dir"
+            if ! gh release download "$tag" --repo heighxomium/repo.001 --pattern '*.apk' --dir "$dir" > "$RUNNER_TEMP/history-download.log" 2>&1; then
+              echo '::error::Could not inspect an existing release APK; refusing a possibly colliding versionCode.'; exit 1
+            fi
+            shopt -s nullglob
+            apks=("$dir"/*.apk)
+            (( ${#apks[@]} > 0 )) || { echo '::error::Existing APK assets could not be downloaded.'; exit 1; }
+            for apk in "${apks[@]}"; do
+              code="$("$analyzer" manifest version-code "$apk" 2>/dev/null)" || { echo '::error::Could not read existing APK versionCode.'; exit 1; }
+              [[ "$code" =~ ^[1-9][0-9]{0,9}$ ]] || { echo '::error::Invalid versionCode in an existing APK.'; exit 1; }
+              (( code <= 2100000000 )) || { echo '::error::Existing APK versionCode exceeds Android limit.'; exit 1; }
+              (( code > max_code )) && max_code=$code
+            done
+            rm -rf "$dir"
+          done < "$RUNNER_TEMP/repo001-release-assets.tsv"
+          (( max_code < 2100000000 )) || { echo '::error::Android versionCode limit reached.'; exit 1; }
+          VERSION_CODE=$((max_code + 1))
+          { echo "version=$VERSION"; echo "version_code=$VERSION_CODE"; } >> "$GITHUB_OUTPUT"
+          echo 'Release version allocated after inspecting existing private APKs.'
+
+      - name: Set up Python lint dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/repo001-venv"
+          if ! "$RUNNER_TEMP/repo001-venv/bin/python" -m pip install --disable-pip-version-check 'ruff==0.17.6' > "$RUNNER_TEMP/python-install.log" 2>&1; then
+            echo '::error::Python lint dependency installation failed; details withheld.'; exit 1
+          fi
+
+      - name: Run Python lint, tests, and asset validation
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! "$RUNNER_TEMP/repo001-venv/bin/ruff" check scripts > "$RUNNER_TEMP/ruff.log" 2>&1; then echo '::error::Python lint failed; details withheld.'; exit 1; fi
+          if ! python3 -m unittest discover -s scripts/tests -p 'test_*.py' > "$RUNNER_TEMP/python-tests.log" 2>&1; then echo '::error::Python tests failed; details withheld.'; exit 1; fi
+          if ! python3 scripts/validate_assets.py > "$RUNNER_TEMP/assets.log" 2>&1; then echo '::error::Asset validation failed; details withheld.'; exit 1; fi
+          echo 'Python lint, unit tests, and asset validation passed.'
+
+      - name: Run Android unit tests and debug lint
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          if ! ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug > "$RUNNER_TEMP/gradle-checks.log" 2>&1; then
+            echo '::error::Android test/lint gate failed; details withheld.'; exit 1
+          fi
+          echo 'Android unit tests and debug lint passed.'
+
+      - name: Decode release keystore
+        env:
+          R1_RELEASE_KEYSTORE_BASE64: ${{ secrets.R1_RELEASE_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$R1_RELEASE_KEYSTORE_BASE64" ]] || { echo '::error::Missing release keystore; refusing a test-key release.'; exit 1; }
+          umask 077
+          printf '%s' "$R1_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/repo001-upload-key.jks"
+          test -s "$RUNNER_TEMP/repo001-upload-key.jks"
+
+      - name: Derive and validate installed signer fingerprint
+        id: signer
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/repo001-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.R1_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.R1_KEY_ALIAS }}
+          EXPECTED_CERT_OVERRIDE: ${{ secrets.R1_EXPECTED_CERT_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$STORE_PASSWORD" && -n "$KEY_ALIAS" ]] || { echo '::error::Missing release keystore password or alias.'; exit 1; }
+          derived="$(keytool -list -v -keystore "$KEYSTORE_PATH" -alias "$KEY_ALIAS" -storepass "$STORE_PASSWORD" 2>/dev/null | awk -F': ' '/SHA256:/{print $2; exit}' | tr -d ':[:space:]')"
+          expected="${EXPECTED_CERT_OVERRIDE:-$derived}"
+          expected="${expected#SHA256:}"
+          expected="${expected//:/}"
+          [[ "$expected" =~ ^[[:xdigit:]]{64}$ ]] || { echo '::error::Installed signer must be a 64-digit SHA-256 fingerprint.'; exit 1; }
+          echo "sha256=$expected" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed release APK
+        working-directory: source
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/repo001-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.R1_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.R1_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.R1_KEY_ALIAS }}
+          EXPECTED_CERT_SHA256: ${{ steps.signer.outputs.sha256 }}
+          DATASET_PUBLISHABLE_KEY: ${{ secrets.R1_SUPABASE_PUBLISHABLE_KEY }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$KEY_PASSWORD" && -n "$KEY_ALIAS" ]] || { echo '::error::Missing signing credentials.'; exit 1; }
+          gradle_args=(--no-daemon :app:assembleRelease "-PreleaseVersionName=$RELEASE_VERSION" "-PreleaseVersionCode=$RELEASE_VERSION_CODE")
+          if [[ -n "$DATASET_PUBLISHABLE_KEY" ]]; then
+            gradle_args+=("-PdatasetPublishableKey=$DATASET_PUBLISHABLE_KEY")
+          fi
+          if ! ./gradlew "${gradle_args[@]}" > "$RUNNER_TEMP/gradle-release.log" 2>&1; then
+            echo '::error::Release build failed; details withheld.'; exit 1
+          fi
+          echo 'Release APK build passed.'
+
+      - name: Verify APK metadata, signature, and hardening
+        id: apk
+        working-directory: source
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} -eq 1 ]] || { echo '::error::Expected exactly one universal release APK.'; exit 1; }
+          apk_path="$PWD/${apks[0]}"
+          analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+          mapping_path="$PWD/app/build/outputs/mapping/release/mapping.txt"
+          test -s "$mapping_path"
+          actual_name="$("$analyzer" manifest version-name "$apk_path" 2>/dev/null)"
+          actual_code="$("$analyzer" manifest version-code "$apk_path" 2>/dev/null)"
+          [[ "$actual_name" == "$RELEASE_VERSION" && "$actual_code" == "$RELEASE_VERSION_CODE" ]] || {
+            echo '::error::Embedded APK version does not match allocated release metadata.'; exit 1
+          }
+          if ! "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose "$apk_path" > "$RUNNER_TEMP/apksigner.log" 2>&1; then
+            echo '::error::APK signature verification failed.'; exit 1
+          fi
+          if ! python3 scripts/hardening_lanes.py verify-apk "$apk_path" --mapping "$mapping_path" --apkanalyzer "$analyzer" --report "$PWD/build/hardening/report.json" --require-signer-pin > "$RUNNER_TEMP/hardening.log" 2>&1; then
+            echo '::error::Release hardening verification failed.'; exit 1
+          fi
+          echo "path=$apk_path" >> "$GITHUB_OUTPUT"
+          echo 'APK metadata, signature, and hardening checks passed.'
+
+      - name: Publish APK to private repo.001 release
+        env:
+          GH_TOKEN: ${{ secrets.GH_ORG }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          APK_PATH: ${{ steps.apk.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$GH_TOKEN" ]] || { echo '::error::Missing GH_ORG release token.'; exit 1; }
+          if gh release view "$RELEASE_VERSION" --repo heighxomium/repo.001 >/dev/null 2>&1; then
+            echo '::error::Release already exists; refusing to overwrite it.'; exit 1
+          fi
+          sha256sum "$APK_PATH" > "$APK_PATH.sha256"
+          gh release create "$RELEASE_VERSION" --repo heighxomium/repo.001 --target "$SOURCE_SHA" --title "$RELEASE_VERSION" --generate-notes "$APK_PATH" "$APK_PATH.sha256" >/dev/null
+          echo 'Published APK and checksum to the private repo.001 release.'
+
+      - name: Remove signing material
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/repo001-upload-key.jks"
