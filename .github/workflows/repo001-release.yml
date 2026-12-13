@@ -208,6 +208,7 @@ jobs:
         id: apk
         working-directory: source
         env:
+          EXPECTED_CERT_SHA256: ${{ steps.signer.outputs.sha256 }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
           RELEASE_VERSION_CODE: ${{ steps.version.outputs.version_code }}
         shell: bash
