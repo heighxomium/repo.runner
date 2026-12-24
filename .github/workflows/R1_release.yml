@@ -88,34 +88,34 @@ on:
   workflow_dispatch:
     inputs:
       run_pr_ci:
-        description: "PR CI mode: check the latest-updated open non-draft PR of repo.001 (or the PR number below). Docs-only PRs skip the Kotlin tests; assets/ci/build skip automatically while set"
+        description: "PR CI: check latest open non-draft PR (docs-only skips Kotlin tests)"
         type: boolean
         required: true
         default: false
       pr_number:
-        description: "PR CI mode only: specific repo.001 PR number to check instead of the automatic latest open non-draft selection (leave empty for automatic selection)"
+        description: "PR CI only: specific PR number (empty = automatic selection)"
         type: string
         required: false
         default: ""
       update_datasets:
-        description: "assets stage: refresh the datasets (text and images) and commit them to repo.001 main — dispatch from main"
+        description: "Update datasets and commit them to repo.001 main"
         type: boolean
         required: true
         default: false
       run_ci:
-        description: "ci stage: Kotlin unit tests and the lint pass"
+        description: "Kotlin unit tests and lint"
         type: boolean
         required: true
         default: false
       run_build:
-        description: "build stage (on by default): assemble the APK — untick to skip the build and with it publishing"
+        description: "Build the APK (untick to skip build + publishing)"
         type: boolean
         required: true
         default: true
       # The only dropdown: it gates only the publish steps at the end of `build`, so
       # `run_build` above is on by default — unticking it skips the job and nothing publishes.
       publish_release:
-        description: "Publish at the end of build: upload the APK/AAB to the repo.001 release page and the dataset generation to the private data server (needs run_build; set no for a build-only dispatch)"
+        description: "Publish release page + dataset after build (needs run_build)"
         type: choice
         options:
           - "no"
