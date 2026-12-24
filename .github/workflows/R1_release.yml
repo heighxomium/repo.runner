@@ -5,10 +5,9 @@ name: R1 release (repo.001)
 #
 # How this differs from the original:
 #
-# - This workflow lives in heighxomium/repo.runner and is dispatched there. A push or
-#   pull_request in repo.001 cannot trigger a workflow in another repository, so this
-#   is workflow_dispatch-only and the original's change-detection jobs (android_changes,
-#   changes) are gone along with those triggers. Every run builds repo.001's main.
+# - This workflow lives in heighxomium/repo.runner and supports manual dispatch plus
+#   repository_dispatch relays for repo.001 PR and main-push events. A push or
+#   pull_request in repo.001 cannot trigger a workflow in another repository directly.
 # - Every job checks out heighxomium/repo.001 into the workspace root using the GH_ORG
 #   secret, so all relative paths (./gradlew, ./.github/actions/..., python3 -m
 #   support.scripts...) resolve exactly as they do in repo.001. The support scripts are
@@ -122,15 +121,139 @@ on:
         default: "yes"
         required: true
 
-# One run per ref at a time, without ever cancelling a manual dispatch: newer dispatches queue.
+  repository_dispatch:
+    types: [pr-relay, main-push]
+
 concurrency:
-  group: r1-worker-${{ github.ref }}
-  cancel-in-progress: false
+  group: r1-${{ github.event_name == 'repository_dispatch' && github.event.action == 'pr-relay' && format('pr-{0}', github.event.client_payload.pr_number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'repository_dispatch' && github.event.action == 'pr-relay' }}
 
 permissions:
   contents: read
 
 jobs:
+
+  prepare:
+    name: Normalize repository event
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      event: ${{ steps.normalize.outputs.event }}
+      run_ci: ${{ steps.normalize.outputs.run_ci }}
+      update_datasets: ${{ steps.normalize.outputs.update_datasets }}
+      run_build: ${{ steps.normalize.outputs.run_build }}
+      publish_release: ${{ steps.normalize.outputs.publish_release }}
+      pr_number: ${{ steps.normalize.outputs.pr_number }}
+      draft: ${{ steps.normalize.outputs.draft }}
+      stale: ${{ steps.normalize.outputs.stale }}
+      before: ${{ steps.normalize.outputs.before }}
+      after: ${{ steps.normalize.outputs.after }}
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Normalize event
+        env:
+          GH_ORG: ${{ secrets.GH_ORG }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_TYPE: ${{ github.event.action }}
+          PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+          INPUT_RUN_CI: ${{ inputs.run_ci }}
+          INPUT_UPDATE_DATASETS: ${{ inputs.update_datasets }}
+          INPUT_RUN_BUILD: ${{ inputs.run_build }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          MANUAL_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.request
+
+          output = os.environ["GITHUB_OUTPUT"]
+          event_name = os.environ["EVENT_NAME"]
+
+          def boolean(value):
+              return "true" if str(value).lower() == "true" else "false"
+
+          def api(path):
+              request = urllib.request.Request(
+                  "https://api.github.com" + path,
+                  headers={
+                      "Authorization": f"Bearer {os.environ['GH_ORG']}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "r1-event-prepare",
+                  },
+              )
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return json.load(response)
+
+          if event_name == "workflow_dispatch":
+              values = {
+                  "event": "manual",
+                  "run_ci": os.environ.get("INPUT_RUN_CI") or "none",
+                  "update_datasets": boolean(os.environ.get("INPUT_UPDATE_DATASETS", "false")),
+                  "run_build": boolean(os.environ.get("INPUT_RUN_BUILD", "true")),
+                  "publish_release": os.environ.get("INPUT_PUBLISH_RELEASE", "yes"),
+                  "pr_number": os.environ.get("INPUT_PR_NUMBER", ""),
+                  "draft": "false",
+                  "stale": "false",
+                  "before": "",
+                  "after": os.environ.get("MANUAL_SHA", ""),
+              }
+          elif event_name == "repository_dispatch":
+              payload = json.loads(os.environ.get("PAYLOAD") or "{}")
+              event_type = os.environ.get("EVENT_TYPE", "")
+              if event_type == "pr-relay":
+                  number = str(payload.get("pr_number", ""))
+                  if not number.isdigit():
+                      raise RuntimeError(f"Invalid PR number: {number}")
+                  pr = api(f"/repos/heighxomium/repo.001/pulls/{number}")
+                  event_sha = str(payload.get("event_sha", ""))
+                  stale = bool(event_sha and pr["head"]["sha"] != event_sha)
+                  is_open = pr["state"] == "open"
+                  values = {
+                      "event": "pr",
+                      "run_ci": "PR" if is_open and not stale else "none",
+                      "update_datasets": "false",
+                      "run_build": "false",
+                      "publish_release": "no",
+                      "pr_number": str(pr["number"]),
+                      "draft": "true" if pr["draft"] else "false",
+                      "stale": "true" if stale else "false",
+                      "before": "",
+                      "after": pr["head"]["sha"],
+                  }
+              elif event_type == "main-push":
+                  before = str(payload.get("before", ""))
+                  after = str(payload.get("after", ""))
+                  if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", after) or set(after) == {"0"}:
+                      raise RuntimeError("Invalid main-push commit SHA")
+                  current_main = api("/repos/heighxomium/repo.001/branches/main")["commit"]["sha"]
+                  is_current = after == current_main
+                  values = {
+                      "event": "main" if is_current else "stale",
+                      "run_ci": "none",
+                      "update_datasets": "false",
+                      "run_build": "true" if is_current else "false",
+                      "publish_release": "no",
+                      "pr_number": "",
+                      "draft": "false",
+                      "stale": "false" if is_current else "true",
+                      "before": before,
+                      "after": after,
+                  }
+              else:
+                  raise RuntimeError(f"Unsupported repository event: {event_type}")
+          else:
+              raise RuntimeError(f"Unsupported event: {event_name}")
+
+          with open(output, "a", encoding="utf-8") as stream:
+              for key, value in values.items():
+                  stream.write(f"{key}={value}\n")
+          PY
 
   # ---------------------------------------------------------------------------
   # Stage 1: assets — the datasets. Test the tooling, build and validate the
@@ -143,8 +266,11 @@ jobs:
     # A dispatch runs this stage only when its own input is set, like every other
     # stage — a build-only dispatch no longer pays for the Python suite and pre-flight
     # validation it does not need.
-    if: inputs.update_datasets && inputs.run_ci != 'PR'
+    if: >-
+      (needs.prepare.outputs.event == 'manual' && needs.prepare.outputs.update_datasets == 'true' && needs.prepare.outputs.run_ci != 'PR') ||
+      needs.prepare.outputs.event == 'main'
     runs-on: ubuntu-latest
+    needs: [prepare]
     # 45: the image stage downloads the full icon catalogue on top of the per-hero
     # text passes.
     timeout-minutes: 45
@@ -164,7 +290,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: heighxomium/repo.001
-          ref: main
+          ref: ${{ needs.prepare.outputs.event == 'main' && needs.prepare.outputs.after || 'main' }}
           token: ${{ secrets.GH_ORG }}
 
       - name: Set up Python
@@ -314,16 +440,17 @@ jobs:
     name: Kotlin tests and lint
     # A dispatch is independent: selecting `run_ci = main` is the only way to run
     # the tests there.
-    if: inputs.run_ci == 'main'
+    if: needs.prepare.outputs.event == 'manual' && needs.prepare.outputs.run_ci == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    needs: [prepare]
 
     steps:
       - name: Checkout repo.001
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: heighxomium/repo.001
-          ref: main
+          ref: ${{ needs.prepare.outputs.event == 'main' && needs.prepare.outputs.after || 'main' }}
           token: ${{ secrets.GH_ORG }}
 
       - name: Set up Python
@@ -420,9 +547,10 @@ jobs:
   # credentials — the checkout is read-only.
   pr-ci:
     name: PR CI (repo.001)
-    if: inputs.run_ci == 'PR'
+    if: needs.prepare.outputs.run_ci == 'PR' && needs.prepare.outputs.stale != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    needs: [prepare]
     outputs:
       pr_number: ${{ steps.select.outputs.pr_number }}
       docs_only: ${{ steps.docs.outputs.docs_only }}
@@ -436,7 +564,7 @@ jobs:
       - name: Select the PR to check
         id: select
         env:
-          PR_NUMBER_INPUT: ${{ inputs.pr_number }}
+          PR_NUMBER_INPUT: ${{ needs.prepare.outputs.pr_number }}
           GH_TOKEN: ${{ secrets.GH_ORG }}
         shell: bash
         run: |
@@ -457,6 +585,48 @@ jobs:
           fi
           echo "pr_number=$latest" >> "$GITHUB_OUTPUT"
           echo "PR CI target (latest open non-draft): heighxomium/repo.001 PR #$latest"
+
+      - name: Fetch pull request files
+        if: steps.select.outputs.pr_number != ''
+        env:
+          PR_NUMBER: ${{ steps.select.outputs.pr_number }}
+          GH_TOKEN: ${{ secrets.GH_ORG }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          files = []
+          complete = False
+          try:
+              for page in range(1, 4):
+                  url = (
+                      "https://api.github.com/repos/heighxomium/repo.001"
+                      f"/pulls/{os.environ['PR_NUMBER']}/files?per_page=100&page={page}"
+                  )
+                  request = urllib.request.Request(
+                      url,
+                      headers={
+                          "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                          "Accept": "application/vnd.github+json",
+                          "User-Agent": "r1-pr-files",
+                      },
+                  )
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      batch = json.load(response)
+                  files.extend(batch)
+                  if len(batch) < 100:
+                      complete = True
+                      break
+          except Exception as error:
+              print(f"WARNING: PR file fetch failed ({error}); running the full check")
+              files = []
+              complete = False
+
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "pr-files.json"), "w", encoding="utf-8") as handle:
+              json.dump({"files": files, "complete": complete}, handle)
+          PY
 
       - name: Checkout the PR merge ref of repo.001
         if: steps.select.outputs.pr_number != ''
@@ -503,51 +673,28 @@ jobs:
       - name: Detect whether the PR is docs only
         id: docs
         if: steps.select.outputs.pr_number != ''
-        env:
-          PR_NUMBER: ${{ steps.select.outputs.pr_number }}
-          GH_TOKEN: ${{ secrets.GH_ORG }}
         shell: bash
         run: |
           python3 - <<'PY'
           import json
           import os
-          import urllib.request
 
-          from support.scripts.ci.pr_changes import affects_ci
-
-          pr = os.environ["PR_NUMBER"]
-          token = os.environ["GH_TOKEN"]
           files = []
-
-          def fetch_files(page):
-              url = (f"https://api.github.com/repos/heighxomium/repo.001/pulls/{pr}/files"
-                     f"?per_page=100&page={page}")
-              request = urllib.request.Request(url, headers={
-                  "Authorization": f"Bearer {token}",
-                  "Accept": "application/vnd.github+json",
-                  "User-Agent": "repo.runner-pr-ci",
-              })
-              with urllib.request.urlopen(request, timeout=30) as response:
-                  return json.load(response)
-
           try:
-              complete = False
-              for page in (1, 2, 3):
-                  batch = fetch_files(page)
-                  files.extend(batch)
-                  if len(batch) < 100:
-                      complete = True
-                      break
-              docs_only = complete and bool(files) and not any(
-                  affects_ci(f["filename"]) for f in files)
-          except Exception as error:  # fail open: run the full check
+              from support.scripts.ci.pr_changes import affects_ci
+              with open(os.path.join(os.environ["RUNNER_TEMP"], "pr-files.json"), encoding="utf-8") as handle:
+                  payload = json.load(handle)
+              files = payload["files"]
+              docs_only = payload["complete"] and bool(files) and not any(
+                  affects_ci(file["filename"]) for file in files
+              )
+          except Exception as error:
               print(f"WARNING: docs-only detection failed ({error}); running the full check")
               docs_only = False
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"docs_only={'true' if docs_only else 'false'}\n")
           print(f"Docs only: {str(docs_only).lower()} ({len(files)} file(s) changed)")
-
           PY
 
   # ---------------------------------------------------------------------------
@@ -556,8 +703,12 @@ jobs:
   # Runs on the same merge ref the Python stage just checked.
   pr-ci-kotlin:
     name: PR CI Kotlin tests and lint
-    needs: [pr-ci]
-    if: inputs.run_ci == 'PR' && needs.pr-ci.outputs.docs_only == 'false'
+    needs: [pr-ci, prepare]
+    if: >-
+      needs.prepare.outputs.run_ci == 'PR' &&
+      needs.pr-ci.outputs.docs_only == 'false' &&
+      needs.prepare.outputs.draft != 'true' &&
+      needs.prepare.outputs.stale != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -612,17 +763,51 @@ jobs:
         if: always()
         run: python3 -m support.scripts.ci.ci_summary >> "$GITHUB_STEP_SUMMARY"
 
+  android_changes:
+    name: Main push change detection
+    needs: [prepare]
+    if: needs.prepare.outputs.event == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      changed: ${{ steps.detect.outputs.changed }}
+      kotlin_changed: ${{ steps.detect.outputs.kotlin_changed }}
+    steps:
+      - name: Check out repo.001
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: heighxomium/repo.001
+          ref: ${{ needs.prepare.outputs.after }}
+          token: ${{ secrets.GH_ORG }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Detect Android build changes
+        id: detect
+        env:
+          PUSH_BEFORE: ${{ needs.prepare.outputs.before }}
+          GITHUB_SHA: ${{ needs.prepare.outputs.after }}
+        run: python3 -m support.scripts.ci.android_build_changes
+
   # ---------------------------------------------------------------------------
   # Stage 3: build — a debug APK, or a release APK/AAB plus hardening gate and the
   # publish steps when `publish_release` is yes. The release page entry is created on
   # repo.001 (not on this runner repository) through the GH_ORG token.
   build:
     name: App build and publish
-    needs: [assets, ci]
+    needs: [assets, ci, android_changes, prepare]
     # The dispatch branch remains independent: ticking `run_build` runs this job even if
     # the other stages were unticked or failed; the publish steps below still require this
     # job's build and hardening steps to have succeeded (their `success()` guard).
-    if: always() && inputs.run_build && inputs.run_ci != 'PR'
+    if: >-
+      always() &&
+      (
+        (needs.prepare.outputs.event == 'manual' && needs.prepare.outputs.run_build == 'true' && needs.prepare.outputs.run_ci != 'PR') ||
+        (needs.prepare.outputs.event == 'main' && needs.assets.result == 'success' && (needs.android_changes.result != 'success' || needs.android_changes.outputs.kotlin_changed != 'false'))
+      )
     runs-on: ubuntu-latest
     # One job now builds and publishes, so its cap covers the setup, build, hardening and
     # uploads that used to be split across two 45-minute jobs.
@@ -633,7 +818,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: heighxomium/repo.001
-          ref: main
+          ref: ${{ needs.prepare.outputs.event == 'main' && needs.prepare.outputs.after || 'main' }}
           token: ${{ secrets.GH_ORG }}
 
       - name: Set up Python
@@ -657,7 +842,7 @@ jobs:
       - name: Decide whether this build publishes
         id: mode
         env:
-          PUBLISH_INTENDED: ${{ inputs.publish_release == 'yes' }}
+          PUBLISH_INTENDED: ${{ needs.prepare.outputs.publish_release == 'yes' }}
           P12: ${{ secrets.R1_P12 }}
         shell: bash
         run: |

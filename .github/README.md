@@ -21,3 +21,10 @@ Configure read/publish tokens as repository secrets or grant the selected Action
 | `R1_SB_PKEY` | For live probes / publish | Repository | `R1_supabase.yml` → `publisher-probe`, `publish` | Client-facing publishable key |
 | `R1_TEST_PASSWORD` | For live probes / publish | Repository | `R1_supabase.yml` → `access-test`, `publish` | Shared password for approved and unapproved test accounts |
 | `R1_TEST_UNAPPROVED_EMAIL` | For `publish` | Repository | `R1_supabase.yml` → `publish` | Unapproved account email for strict delivery sweep |
+
+## Repository event relays
+
+`R1_release.yml` accepts `repository_dispatch` events with these types:
+
+- `pr-relay`: checks an open PR without publishing. Draft PRs run Python checks but skip Kotlin; closed or stale events are skipped.
+- `main-push`: validates the current `main` commit and runs asset checks and change detection before building. Relay-driven builds do not publish; use an approved manual `workflow_dispatch` release for publishing.
