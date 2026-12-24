@@ -1,0 +1,647 @@
+name: R1 release (repo.001)
+
+# Migration of heighxomium/repo.001's .github/workflows/release.yml into this public
+# runner repository (repo.runner). Naming convention: R<org repo number>_<workflow-name>.
+#
+# How this differs from the original:
+#
+# - This workflow lives in heighxomium/repo.runner and is dispatched there. A push or
+#   pull_request in repo.001 cannot trigger a workflow in another repository, so this
+#   is workflow_dispatch-only and the original's change-detection jobs (android_changes,
+#   changes) are gone along with those triggers. Every run builds repo.001's main.
+# - Every job checks out heighxomium/repo.001 into the workspace root using the GH_ORG
+#   secret, so all relative paths (./gradlew, ./.github/actions/..., python3 -m
+#   support.scripts...) resolve exactly as they do in repo.001. The support scripts are
+#   untouched: their __file__-based roots and the change scripts' GITHUB_WORKSPACE git
+#   cwd both point at the repo.001 checkout.
+# - Secrets hold the repo.001 values under the runner's R1_ prefix: R1_P12, R1_PASS,
+#   R1_ALIAS, R1_EXPECTED_CERT_SHA256 (optional signer-pin override), R1_SB_URL,
+#   R1_SB_SKEY. The environment variable names the scripts and Gradle read (P12, PASS,
+#   ALIAS, EXPECTED_CERT_SHA256, SB_URL, SB_SKEY) are unchanged.
+# - Publishing targets repo.001 explicitly: `gh release create --repo
+#   heighxomium/repo.001` with GH_TOKEN = GH_ORG, and the assets stage's commits push to
+#   repo.001's origin through the checkout's persisted GH_ORG credentials. The default
+#   GITHUB_TOKEN is never used for writes, so no job needs contents: write.
+#
+# Three stages (a dispatch can run any one of them); publishing is the build job's final steps:
+#
+#     assets  ->  ci  ->  build (publishes at its end on a publish dispatch)
+#     datasets    the app   the app built, hardening verified, then the release page
+#     (test,      before   and private data server uploads, when `publish_release` is yes
+#      build,
+#      commit,
+#      upload)
+#
+# Every stage is dispatchable on its own and runs from its own input only: `assets`, `ci` and
+# `build` are checkboxes, `publish_release` is the one yes/no dropdown, and publishing is not a
+# stage of its own — it is the last steps of `build`, reached only after that job's build and
+# hardening steps succeeded (the 2026-12-15 gate, folded into one job so the release artifacts
+# are built once), which is why `build` is checked by default. The job proves what it claims
+# inside itself: hardening runs on the exact bytes the publish steps then upload, and the job
+# refuses to build for publish without the upload keystore — so a green build inside the job is
+# the precondition for trying, and the hardening gate on the shipped bytes is the evidence.
+#
+# Input -> job, one input per stage:
+#
+#   [x] update_datasets     assets: refresh the datasets and commit them to repo.001 main
+#                           (unchecked)
+#   [x] run_ci              ci: Kotlin unit tests and the lint pass                 (unchecked)
+#   [x] run_build           build: the debug APK, or the release APK/AAB and the hardening
+#                           gate instead when `publish_release` is yes              (checked)
+#   [yes/no] publish_release  build only: its final publish steps (release page on
+#                           repo.001 and private dataset server). It never starts
+#                           `build`; it runs inside it. (default yes)
+#
+# So a dispatch with the form untouched builds the app and publishes it; unticking
+# `run_build` while leaving `publish_release` on `yes` skips the build job — and with it
+# publishing — rather than publishing something nothing built. Because `publish_release` is a
+# `choice`, its value is the string "no"/"yes" and every read of it is `== 'yes'`; the three
+# checkboxes stay booleans. Without the upload keystore either path downgrades to a debug
+# build with a warning (a test-signed build is never published, but neither is the run failed
+# for it).
+#
+# No job uploads a build artifact. `ci` and `build` report themselves in the job summary
+# instead — test totals and failures, lint findings, the debug APK's size — because repo.001's
+# artifact storage quota is exhausted and every upload failed with `Failed to CreateArtifact`
+# on a green run.
+#
+# No stage mirrors datasets to a public repository. The only dataset publication path is
+# the authenticated private server in the `build` job's publish steps, so a dispatch cannot
+# turn a public copy back on.
+
+on:
+  workflow_dispatch:
+    inputs:
+      update_datasets:
+        description: "assets stage: refresh the datasets (text and images) and commit them to repo.001 main — dispatch from main"
+        type: boolean
+        required: true
+        default: false
+      run_ci:
+        description: "ci stage: Kotlin unit tests and the lint pass"
+        type: boolean
+        required: true
+        default: false
+      run_build:
+        description: "build stage (on by default): assemble the APK — untick to skip the build and with it publishing"
+        type: boolean
+        required: true
+        default: true
+      # The only dropdown: it gates only the publish steps at the end of `build`, so
+      # `run_build` above is on by default — unticking it skips the job and nothing publishes.
+      publish_release:
+        description: "Publish at the end of build: upload the APK/AAB to the repo.001 release page and the dataset generation to the private data server (needs run_build; set no for a build-only dispatch)"
+        type: choice
+        options:
+          - "no"
+          - "yes"
+        default: "yes"
+        required: true
+
+# One run per ref at a time, without ever cancelling a manual dispatch: newer dispatches queue.
+concurrency:
+  group: r1-worker-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+
+  # ---------------------------------------------------------------------------
+  # Stage 1: assets — the datasets. Test the tooling, build and validate the
+  # datasets on a dispatch, and commit them to repo.001 main. Nothing is mirrored:
+  # publishing a generation belongs to the `build` job's publish steps, so this stage
+  # never writes outside repo.001. Every dataset decision lives here; no app stage
+  # writes an asset.
+  assets:
+    name: Assets (datasets)
+    # A dispatch runs this stage only when its own input is set, like every other
+    # stage — a build-only dispatch no longer pays for the Python suite and pre-flight
+    # validation it does not need.
+    if: inputs.update_datasets
+    runs-on: ubuntu-latest
+    # 45: the image stage downloads the full icon catalogue on top of the per-hero
+    # text passes.
+    timeout-minutes: 45
+
+    steps:
+      - name: Require dispatch from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run the manual dataset update from main; successful updates are committed directly to repo.001 main."
+          exit 1
+
+      # The workspace root becomes the repo.001 checkout, so every relative path in
+      # this workflow and every support script resolves as it does in repo.001. The
+      # GH_ORG token also persists in the git config, which is what lets the commit
+      # steps below push back to repo.001's origin.
+      - name: Check out repo.001
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: heighxomium/repo.001
+          ref: main
+          token: ${{ secrets.GH_ORG }}
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Install the Python linter
+        run: python3 -m pip install --disable-pip-version-check "ruff==0.17.6"
+
+      - name: Lint the Python tooling
+        run: ruff check support
+
+      - name: Run the Python unit tests
+        run: python3 -m unittest discover -s support/scripts/tests -t . -p 'test_*.py'
+
+      # The pre-flight validator reads only the bundled assets, `strings.xml`, the
+      # DatasetStore.kt download manifest and the tooling under `support/`
+      # (validate_assets.py's inputs). On a dispatch there is no diff basis, so the
+      # validator always runs.
+      - name: Validate bundled assets (pre-flight)
+        run: python3 -m support.scripts.validation.validate_assets
+
+      # Four producer scripts, four steps, in the order their outputs are read: rankings,
+      # the per-hero enrichment, the Academy tables, then the icons. Each script owns its
+      # own stage sequence and its own throttle/retry state, so a producer's order lives in
+      # one place — the script — instead of in a stage loop here.
+      #
+      # Bounded, verified failure: one unreachable upstream must not abort the whole
+      # refresh (both Rone hosts are external and have failed independently), so a failed
+      # producer keeps its code visible and the post-build validator stays the gate. A
+      # stage whose file was left untouched still validates.
+      - name: Build hero rankings (all ranks, 7 days)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          if python3 -m support.scripts.datasets.build_hero_rankings 2>&1 | tee "$RUNNER_TEMP/step.log"; then
+            exit 0
+          else
+            status=$?
+          fi
+          tail -n 20 "$RUNNER_TEMP/step.log" | python3 -c 'import sys; msg = " | ".join(l.strip() for l in sys.stdin if l.strip()).replace("%","%25").replace("\r","%0D")[:1500]; print("::error title=build_hero_rankings failed::" + msg)'
+          exit "$status"
+
+      - name: Enrich skills, combos, matchups and trends (per-hero Rone pass)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          if python3 -m support.scripts.datasets.build_hero_enrichment 2>&1 | tee "$RUNNER_TEMP/step.log"; then
+            exit 0
+          else
+            status=$?
+          fi
+          tail -n 20 "$RUNNER_TEMP/step.log" | python3 -c 'import sys; msg = " | ".join(l.strip() for l in sys.stdin if l.strip()).replace("%","%25").replace("\r","%0D")[:1500]; print("::error title=build_hero_enrichment failed::" + msg)'
+          exit "$status"
+
+      - name: Build Academy datasets (reference tables, equipment, per-hero builds)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          if python3 -m support.scripts.datasets.build_academy_assets 2>&1 | tee "$RUNNER_TEMP/step.log"; then
+            exit 0
+          else
+            status=$?
+          fi
+          tail -n 20 "$RUNNER_TEMP/step.log" | python3 -c 'import sys; msg = " | ".join(l.strip() for l in sys.stdin if l.strip()).replace("%","%25").replace("\r","%0D")[:1500]; print("::error title=build_academy_assets failed::" + msg)'
+          exit "$status"
+
+      - name: Build image datasets (icons & default hero wallpapers)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          if python3 -m support.scripts.datasets.build_image_assets 2>&1 | tee "$RUNNER_TEMP/step.log"; then
+            exit 0
+          else
+            status=$?
+          fi
+          tail -n 20 "$RUNNER_TEMP/step.log" | python3 -c 'import sys; msg = " | ".join(l.strip() for l in sys.stdin if l.strip()).replace("%","%25").replace("\r","%0D")[:1500]; print("::error title=build_image_assets failed::" + msg)'
+          exit "$status"
+
+      - name: Validate bundled assets (after build)
+        run: |
+          set -o pipefail
+          if python3 -m support.scripts.validation.validate_assets 2>&1 | tee "$RUNNER_TEMP/validate.log"; then
+            exit 0
+          else
+            status=$?
+          fi
+          (grep -E '^FAIL:|failure\(s\)' "$RUNNER_TEMP/validate.log" || tail -n 20 "$RUNNER_TEMP/validate.log") | head -n 20 | python3 -c 'import sys; msg = " | ".join(l.strip() for l in sys.stdin if l.strip()).replace("%","%25").replace("\r","%0D")[:1500]; print("::error title=validate_assets failed::" + msg)'
+          exit "$status"
+
+      # The datasets just changed, so the manifest that describes them did too. Regenerate it
+      # here, in the stage that owns asset writes, and commit it with them: `build`
+      # verifies the manifest instead of rewriting it, and a refresh that left it
+      # stale would fail the next build (and, worse, mark honest installs as modified).
+      - name: Regenerate the bundled asset digests
+        env:
+          ASSET_DIGESTS_WRITE: "1"
+        run: python3 -m support.scripts.security.asset_digests
+
+      # Two commits, media first: a state with icons but no icon references always
+      # validates, so the text commit can never land on a broken tree. Both push to
+      # repo.001's origin with the GH_ORG credentials the checkout persisted; GH_ORG
+      # therefore needs write access to repo.001 for this stage.
+      - name: Commit image datasets directly to main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # The icons and wallpapers directories appear only after the first successful
+          # image stage; create them so `git add` never errors on the allow-list below.
+          mkdir -p app/src/main/assets/icons \
+                   app/src/main/assets/heroes/wallpapers
+          git add -- app/src/main/assets/icons \
+                    app/src/main/assets/items/portraits \
+                    app/src/main/assets/heroes/wallpapers
+          if git diff --cached --quiet; then
+            echo "The generated image datasets are unchanged; nothing to commit."
+          else
+            git commit -m "Update image datasets"
+            git push origin HEAD:refs/heads/main
+          fi
+
+      - name: Commit validated dataset directly to main
+        run: |
+          set -euo pipefail
+          git add -- app/src/main/assets/integrity \
+                    app/src/main/assets/heroes/ranking.json \
+                    app/src/main/assets/heroes/skills.json \
+                    app/src/main/assets/heroes/synergies.json \
+                    app/src/main/assets/heroes/academy.json \
+                    app/src/main/assets/academy/reference.json \
+                    app/src/main/assets/academy/equipment.json \
+                    app/src/main/assets/items/buildpath.json
+          if git diff --cached --quiet; then
+            echo "The generated dataset is unchanged; nothing to commit."
+            exit 0
+          fi
+          git commit -m "Update Rone hero datasets"
+          git push origin HEAD:refs/heads/main
+
+  # ---------------------------------------------------------------------------
+  # Stage 2: ci — the app before it is built. Kotlin unit tests and the lint pass
+  # only; assembling an installable artifact belongs to `build`, so a failing test
+  # never costs a debug assembly.
+  ci:
+    name: Kotlin tests and lint
+    # A dispatch is independent: ticking `ci` is the only way to run the tests there.
+    if: inputs.run_ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repo.001
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: heighxomium/repo.001
+          ref: main
+          token: ${{ secrets.GH_ORG }}
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      # The shared toolchain action (JDK, pinned SDK, Gradle — versions and the SDK cache
+      # live there). It resolves from the repo.001 checkout at the workspace root. Unit
+      # tests and lint never build the native sentinel, so this job takes the non-native
+      # variant and installs no NDK/CMake.
+      - name: Set up the Android toolchain (no native components)
+        uses: ./.github/actions/android-setup
+        with:
+          native_components: "false"
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x gradlew
+
+      # Debug builds need no keystore: AGP signs them with its default debug key.
+      # On failure the tail of the log is echoed as workflow annotations so the error
+      # is visible on the check run itself, not only in the (sometimes unreachable)
+      # raw job log.
+      - name: Unit tests and lint
+        env:
+          TASKS: ":app:testDebugUnitTest :app:lintDebug"
+        run: |
+          set -o pipefail
+          # `if` is errexit-exempt (this script runs under bash -e), so a failing
+          # Gradle lands in the else branch instead of aborting the whole step.
+          if ./gradlew --no-daemon $TASKS 2>&1 | tee "$RUNNER_TEMP/gradle.log"; then
+            exit 0
+          else
+            status=$?
+          fi
+          echo "::error::Gradle failed with exit code $status. Key log lines:"
+          {
+            # Failing unit tests, parsed from the JUnit XML Gradle leaves behind.
+            python3 - <<'PYTEST' 2>/dev/null
+          import glob
+          import xml.etree.ElementTree as ET
+
+          for report in glob.glob("app/build/test-results/testDebugUnitTest/*.xml"):
+              for case in ET.parse(report).getroot().iter("testcase"):
+                  for failure in list(case.iter("failure")) + list(case.iter("error")):
+                      detail = "\n".join(part for part in (failure.get("message"), failure.text) if part).strip().splitlines()
+                      print("e: TEST FAILED", f"{case.get('classname')}.{case.get('name')}:", detail[0] if detail else "")
+                      # Surface the source line from the JUnit trace; CI logs are sometimes
+                      # inaccessible after the run, while annotations remain available.
+                      frames = [line.strip() for line in detail if line.strip().startswith("at ")]
+                      test_frames = [frame for frame in frames if "PatchNotesScreenInputsTest.kt:" in frame]
+                      for frame in (test_frames[:2] or frames[:5]):
+                          print("e:   " + frame)
+          PYTEST
+            # Compiler errors and task failures straight from the log. Warnings are omitted
+            # so they cannot crowd actionable failures out of the check annotation limit.
+            grep -E '^(e: |> Task .* FAILED|FAILURE:|.* FAILED$)' "$RUNNER_TEMP/gradle.log" | tail -n 12
+            # The root cause of a failed task lives under "What went wrong" (or, for AAR
+            # metadata, in the numbered issue list) as indented lines the pattern above never
+            # matches — surface it for the same reason as the step comment: the raw job log
+            # is not always reachable.
+            grep -A 14 'issues were found when checking AAR metadata' "$RUNNER_TEMP/gradle.log" | head -n 16
+            grep -A 8 'What went wrong' "$RUNNER_TEMP/gradle.log" | head -n 14
+          } > "$RUNNER_TEMP/gradle-errors.txt" || true
+          # A daemon or worker can terminate without Gradle's normal failure markers. Keep a
+          # bounded tail so the check explains a nonzero exit instead of only saying Gradle failed.
+          if ! grep -qE '^(e: |e: TEST FAILED|> Task .* FAILED|FAILURE:|.* FAILED$)' "$RUNNER_TEMP/gradle-errors.txt"; then
+            tail -n 80 "$RUNNER_TEMP/gradle.log" >> "$RUNNER_TEMP/gradle-errors.txt"
+          fi
+          while IFS= read -r line; do
+            escaped=${line//'%'/'%25'}
+            escaped=${escaped//$'\r'/'%0D'}
+            echo "::error::${escaped}"
+          done < "$RUNNER_TEMP/gradle-errors.txt"
+          exit "$status"
+
+      # The same renderer `build` runs, against the reports this job actually left behind:
+      # lint findings and unit-test totals. Storage-free, and it never changes the job's
+      # conclusion (support/scripts/ci/ci_summary.py).
+      - name: Summarise unit tests and lint
+        if: always()
+        run: python3 -m support.scripts.ci.ci_summary >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Stage 3: build — a debug APK, or a release APK/AAB plus hardening gate and the
+  # publish steps when `publish_release` is yes. The release page entry is created on
+  # repo.001 (not on this runner repository) through the GH_ORG token.
+  build:
+    name: App build and publish
+    needs: [assets, ci]
+    # The dispatch branch remains independent: ticking `run_build` runs this job even if
+    # the other stages were unticked or failed; the publish steps below still require this
+    # job's build and hardening steps to have succeeded (their `success()` guard).
+    if: always() && inputs.run_build
+    runs-on: ubuntu-latest
+    # One job now builds and publishes, so its cap covers the setup, build, hardening and
+    # uploads that used to be split across two 45-minute jobs.
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repo.001
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: heighxomium/repo.001
+          ref: main
+          token: ${{ secrets.GH_ORG }}
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      # The app checks its own bundled files against `integrity/bundled.sha256`, so a manifest
+      # that no longer describes the tree would mark every honest install as modified at launch.
+      # CI fails here instead, before anything is built; `test_asset_digests.py` catches the same
+      # staleness on a pull request, and `ASSET_DIGESTS_WRITE=1` regenerates after a data change.
+      - name: Verify the bundled asset digests
+        run: python3 -m support.scripts.security.asset_digests
+
+      # Publishing is decided once, here. A dispatch publishes only when its publish_release
+      # dropdown says yes — but only with the real upload keystore configured: the committed
+      # keystore in repo.001 is the public test key and a test-signed build must never be
+      # published (support/docs/main/hardening.md §6), so without that secret publishing
+      # downgrades to a plain debug build with a warning, never a red run and never a
+      # test-signed release. Every later publish step keys off this one output.
+      - name: Decide whether this build publishes
+        id: mode
+        env:
+          PUBLISH_INTENDED: ${{ inputs.publish_release == 'yes' }}
+          P12: ${{ secrets.R1_P12 }}
+        shell: bash
+        run: |
+          if [ "$PUBLISH_INTENDED" != "true" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${P12:-}" ]; then
+            echo "::warning::Publishing was intended but R1_P12 is not configured; building debug and skipping the release uploads."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      # The tag and the versionCode come from one place, so the tag on the release page
+      # and the versionName inside the APK can never disagree: the shared action holds the
+      # one formula, this job computes it once, and the publish steps below read it. The
+      # run number and run id are this runner repository's, which keeps the version unique
+      # across repo.001 releases.
+      - name: Stamp the release version
+        id: version
+        if: steps.mode.outputs.publish == 'true'
+        uses: ./.github/actions/release-version
+
+      # The committed keystore in app/keystore/ is the public TEST key: it proves a build
+      # verifies, and nothing more. A publishable build needs the real upload key, which
+      # lives in this repository as R1_P12. This step materialises it from the secret and
+      # exports P12_PATH for Gradle. On a publish run the mode step above has already
+      # required the secret, so the fallback below only ever applies
+      # to a build nobody will publish (the mode step above downgraded it).
+      - name: Prepare the release keystore
+        if: steps.mode.outputs.publish == 'true'
+        env:
+          P12: ${{ secrets.R1_P12 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${P12:-}" ]; then
+            echo "No upload keystore configured; this release build will be test-signed and can never be published."
+            exit 0
+          fi
+          umask 077
+          printf '%s' "$P12" | base64 -d > "$RUNNER_TEMP/release-upload.p12"
+          chmod 600 "$RUNNER_TEMP/release-upload.p12"
+          echo "P12_PATH=$RUNNER_TEMP/release-upload.p12" >> "$GITHUB_ENV"
+          echo "Upload keystore materialised; the release build will use it."
+
+      # The pin is compiled into BuildConfig and into libsentinel.so, so it has to be right
+      # *here*, not at publish time. `pin_signer` prefers the explicit secret — the only
+      # correct source when the installed signer is Play's app-signing certificate rather
+      # than the upload key — and otherwise reads the fingerprint out of the upload keystore
+      # this job materialised, so a sideloaded release is pinned instead of silently shipping
+      # UNPINNED. It exports EXPECTED_CERT_SHA256 for the steps below, and a value that is not
+      # a SHA-256 fails the job rather than pinning something no install can match.
+      - name: Pin the installed signer
+        if: steps.mode.outputs.publish == 'true'
+        env:
+          EXPECTED_CERT_SHA256: ${{ secrets.R1_EXPECTED_CERT_SHA256 }}
+          PASS: ${{ secrets.R1_PASS }}
+          ALIAS: ${{ secrets.R1_ALIAS }}
+        run: python3 -m support.scripts.security.pin_signer
+
+      # The shared toolchain action (JDK, pinned SDK incl. NDK/CMake for the native
+      # sentinel, Gradle; versions and the SDK cache live there), resolved from the
+      # repo.001 checkout at the workspace root.
+      - name: Set up the Android toolchain
+        uses: ./.github/actions/android-setup
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x gradlew
+
+      # Debug builds need no keystore: AGP signs them with its default debug key. A publish
+      # run skips the debug assembly entirely — the release tasks compile the same sources,
+      # and the job summary simply has no debug APK size to report on such a run.
+      # On failure the tail of the log is echoed as workflow annotations so the error
+      # is visible on the check run itself, not only in the (sometimes unreachable)
+      # raw job log.
+      - name: Build the app
+        env:
+          TASKS: ${{ steps.mode.outputs.publish == 'true' && ':app:assembleRelease :app:bundleRelease' || ':app:assembleDebug' }}
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          PASS: ${{ secrets.R1_PASS }}
+          ALIAS: ${{ secrets.R1_ALIAS }}
+        run: |
+          set -o pipefail
+          # `if` is errexit-exempt (this script runs under bash -e), so a failing
+          # Gradle lands in the else branch instead of aborting the whole step.
+          # Only a release build carries a version stamp; an empty -PreleaseVersionName
+          # would fail Gradle's paired-input validation on a debug-only run.
+          version_args=()
+          if [ -n "${VERSION:-}" ]; then
+            version_args+=("-PreleaseVersionName=$VERSION" "-PreleaseVersionCode=$VERSION_CODE")
+          fi
+          if ./gradlew --no-daemon $TASKS ${version_args[@]+"${version_args[@]}"} 2>&1 | tee "$RUNNER_TEMP/gradle.log"; then
+            exit 0
+          else
+            status=$?
+          fi
+          echo "::error::Gradle failed with exit code $status. Key log lines:"
+          {
+            # Failing unit tests, parsed from the JUnit XML Gradle leaves behind.
+            python3 - <<'PYTEST' 2>/dev/null
+          import glob
+          import xml.etree.ElementTree as ET
+
+          for report in glob.glob("app/build/test-results/testDebugUnitTest/*.xml"):
+              for case in ET.parse(report).getroot().iter("testcase"):
+                  for failure in list(case.iter("failure")) + list(case.iter("error")):
+                      detail = "\n".join(part for part in (failure.get("message"), failure.text) if part).strip().splitlines()
+                      print("e: TEST FAILED", f"{case.get('classname')}.{case.get('name')}:", detail[0] if detail else "")
+                      # Surface the source line from the JUnit trace; CI logs are sometimes
+                      # inaccessible after the run, while annotations remain available.
+                      frames = [line.strip() for line in detail if line.strip().startswith("at ")]
+                      test_frames = [frame for frame in frames if "PatchNotesScreenInputsTest.kt:" in frame]
+                      for frame in (test_frames[:2] or frames[:5]):
+                          print("e:   " + frame)
+          PYTEST
+            # Compiler errors and task failures straight from the log. Warnings are omitted
+            # so they cannot crowd actionable failures out of the check annotation limit.
+            grep -E '^(e: |> Task .* FAILED|FAILURE:|.* FAILED$)' "$RUNNER_TEMP/gradle.log" | tail -n 12
+            # The root cause of a failed task lives under "What went wrong" (or, for AAR
+            # metadata, in the numbered issue list) as indented lines the pattern above never
+            # matches — surface it for the same reason as the step comment: the raw job log
+            # is not always reachable.
+            grep -A 14 'issues were found when checking AAR metadata' "$RUNNER_TEMP/gradle.log" | head -n 16
+            grep -A 8 'What went wrong' "$RUNNER_TEMP/gradle.log" | head -n 14
+          } > "$RUNNER_TEMP/gradle-errors.txt" || true
+          # A daemon or worker can terminate without Gradle's normal failure markers. Keep a
+          # bounded tail so the check explains a nonzero exit instead of only saying Gradle failed.
+          if ! grep -qE '^(e: |e: TEST FAILED|> Task .* FAILED|FAILURE:|.* FAILED$)' "$RUNNER_TEMP/gradle-errors.txt"; then
+            tail -n 80 "$RUNNER_TEMP/gradle.log" >> "$RUNNER_TEMP/gradle-errors.txt"
+          fi
+          while IFS= read -r line; do
+            escaped=${line//'%'/'%25'}
+            escaped=${escaped//$'\r'/'%0D'}
+            echo "::error::${escaped}"
+          done < "$RUNNER_TEMP/gradle-errors.txt"
+          exit "$status"
+
+      # Remove the materialised upload keystore once the build finishes so it never
+      # lingers on the runner after signing.
+      - name: Clean up the release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-upload.p12"
+
+      # Only a publish run builds release artifacts (`TASKS` above), so this gate belongs to
+      # that case: a debug or downgraded build has no release APK to verify, and the step
+      # must not turn "nothing to check" into a red build.
+      - name: Verify the hardening lanes on the release APK
+        if: steps.mode.outputs.publish == 'true'
+        shell: bash
+        run: python3 -m support.scripts.security.hardening_lanes
+
+      # The two uploads, at the end of this same job: the artifacts above are the exact
+      # bytes being published, already hardening-verified, so no second build in a
+      # separate job is needed to prove them. They run only in publish mode (a publish
+      # dispatch) whose build and hardening steps succeeded — `success()` keeps a failed
+      # build from ever reaching them. A failed upload (missing secret, network, a release
+      # that already exists, a server error) warns but never fails the run:
+      # `continue-on-error` below, so a green build is never turned red by the publishing
+      # tail.
+      - name: Publish the release page entry
+        continue-on-error: true
+        if: success() && steps.mode.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_ORG }}
+          VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=$(ls -1 app/build/outputs/apk/release/*.apk | head -1)
+          aab=$(ls -1 app/build/outputs/bundle/release/*.aab | head -1)
+          # The AAB is a store package, not a side-loadable build, so both ship here and
+          # the release page is the one place a version can be downloaded from. The release
+          # belongs to repo.001, not to this runner repository: --repo and the GH_ORG token
+          # target it explicitly, and --target is the checked-out repo.001 commit (HEAD in
+          # the workspace), not this workflow's GITHUB_SHA.
+          gh release create "$VERSION" "$apk" "$aab" \
+            --repo heighxomium/repo.001 \
+            --title "$VERSION" \
+            --target "$(git rev-parse HEAD)" \
+            --generate-notes
+
+      # The private data server is the authenticated endpoint the app reads a generation
+      # from. Publishing uploads the validated dataset, reads every byte back, commits it
+      # and then activates it with a compare-and-swap on the epoch; a failure leaves the
+      # previous generation active. The script reads SB_URL/SB_SKEY from the environment;
+      # their values come from the R1_-prefixed secrets.
+      - name: Publish the dataset generation to the private data server
+        continue-on-error: true
+        if: success() && steps.mode.outputs.publish == 'true'
+        env:
+          SB_URL: ${{ secrets.R1_SB_URL }}
+          SB_SKEY: ${{ secrets.R1_SB_SKEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${SB_SKEY:-}" ] || [ -z "${SB_URL:-}" ]; then
+            echo "::warning::R1_SB_URL and/or R1_SB_SKEY are not configured; skipping the dataset publish (the release page entry above is unaffected)."
+            exit 0
+          fi
+          PUBLISH_ACTOR="ci:github-actions:${{ github.run_id }}" \
+            python3 -m support.scripts.delivery.private_dataset_publish
+
+      # Diagnostics, and the only place this job reports them: no artifact is uploaded.
+      # The `debug-and-reports` upload that used to follow this step is gone (2026-12-15):
+      # the repository's artifact storage quota is exhausted, so `upload-artifact` failed
+      # with `Failed to CreateArtifact` on every run and annotated a green job with an error
+      # it could not act on. What a reader wants after a run — test totals and failures, lint
+      # findings, the debug APK's size — is rendered into the job summary instead. It is
+      # written from whatever Gradle left behind, says so when a report is absent, and always
+      # exits 0 so it cannot change the job's conclusion (support/scripts/ci/ci_summary.py, pinned by
+      # support/scripts/tests/test_ci_summary.py).
+      - name: Summarise tests, lint and the debug APK
+        if: always()
+        run: python3 -m support.scripts.ci.ci_summary >> "$GITHUB_STEP_SUMMARY"
