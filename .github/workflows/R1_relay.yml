@@ -1,0 +1,83 @@
+name: R1 relay (repo.001 CircleCI events)
+
+# Receives the repository_dispatch events that heighxomium/repo.001's CircleCI
+# relay (.circleci/config.yml) sends to this repository, and re-dispatches
+# R1_release.yml in CI-only mode:
+#
+# - pr-relay  -> run_ci=PR with pr_number from the payload (PR checks only;
+#                assets/build stay skipped in PR mode)
+# - main-push -> run_ci=main (Kotlin tests + lint on repo.001 main)
+#
+# Neither event path builds or publishes: run_build=false and publish_release=no
+# on every re-dispatch, so publishing stays a manual workflow_dispatch decision.
+#
+# The CircleCI relay authenticates with the GH_RELAY_TOKEN secret stored in the
+# CIRCLE_CI context; this workflow re-dispatches with GITHUB_TOKEN, which needs
+# actions: write (granted in permissions below) for same-repository dispatches.
+
+on:
+  repository_dispatch:
+    types: [pr-relay, main-push]
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Re-dispatch R1_release.yml in CI-only mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TYPE: ${{ github.event.repository_dispatch.event_type }}
+          CLIENT_PAYLOAD: ${{ toJson(github.event.repository_dispatch.client_payload) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          event_type = os.environ["EVENT_TYPE"]
+          payload = json.loads(os.environ["CLIENT_PAYLOAD"] or "{}")
+
+          if event_type == "pr-relay":
+              pr_number = payload.get("pr_number")
+              if pr_number is None:
+                  raise SystemExit("pr-relay payload is missing pr_number")
+              inputs = {
+                  "update_datasets": False,
+                  "run_ci": "PR",
+                  "pr_number": str(pr_number),
+                  "run_build": False,
+                  "publish_release": "no",
+              }
+          elif event_type == "main-push":
+              inputs = {
+                  "update_datasets": False,
+                  "run_ci": "main",
+                  "pr_number": "",
+                  "run_build": False,
+                  "publish_release": "no",
+              }
+          else:
+              raise SystemExit(f"Unknown event type: {event_type}")
+
+          request = urllib.request.Request(
+              "https://api.github.com/repos/heighxomium/repo.runner"
+              "/actions/workflows/R1_release.yml/dispatches",
+              data=json.dumps({"ref": "main", "inputs": inputs}).encode("utf-8"),
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": "r1-relay-consumer",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(request, timeout=30) as response:
+              if response.status != 204:
+                  raise SystemExit(f"Unexpected dispatch status: {response.status}")
+          print(f"Re-dispatched R1_release.yml ({event_type}): {inputs}")
+          PY
