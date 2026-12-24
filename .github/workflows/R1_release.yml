@@ -33,7 +33,7 @@ name: R1 release (repo.001)
 #      upload)
 #
 # Every stage is dispatchable on its own and runs from its own input only: `assets` and
-# `build` are checkboxes, the CI stage comes from the `ci_run` dropdown (`main` = `ci` job,
+# `build` are checkboxes, the CI stage comes from the `run_ci` dropdown (`main` = `ci` job,
 # `PR` = PR CI mode, `none` = no CI stage), `publish_release` is the one yes/no dropdown, and
 # publishing is not a stage of its own — it is the last steps of `build`, reached only after that job's build and
 # hardening steps succeeded (the 2026-12-15 gate, folded into one job so the release artifacts
@@ -44,9 +44,9 @@ name: R1 release (repo.001)
 #
 # Input -> job, one input per stage:
 #
-#   [x] ci_run              CI source: none = no CI stage (default), PR = check a
+#   [x] run_ci              CI source: none = no CI stage (default), PR = check a
 #                           pull request, main = Kotlin tests + lint on main
-#   [x] pr_number           Only when ci_run = PR: specific PR number to check
+#   [x] pr_number           Only when run_ci = PR: specific PR number to check
 #                           instead of the automatic latest selection (empty)
 #   [x] update_datasets     assets: refresh the datasets and commit them to repo.001 main
 #                           (unchecked)
@@ -56,10 +56,10 @@ name: R1 release (repo.001)
 #                           repo.001 and private dataset server). It never starts
 #                           `build`; it runs inside it. (default yes)
 #
-# CI source (`ci_run`): `none` (default) runs no CI stage; `main` runs the `ci`
+# CI source (`run_ci`): `none` (default) runs no CI stage; `main` runs the `ci`
 # job (Kotlin tests + lint on repo.001 main); `PR` runs PR CI mode — the
 # assets/build jobs skip automatically in that mode, so a dispatch with only
-# `ci_run = PR` runs nothing but the PR check — no build, no publish, no dataset
+# `run_ci = PR` runs nothing but the PR check — no build, no publish, no dataset
 # commits. The PR is selected automatically (latest-updated open non-draft)
 # unless `pr_number` names one. Changed files are classified with repo.001's own
 # `affects_ci` rules on the PR's merge ref on top of the current main: a
@@ -87,7 +87,7 @@ name: R1 release (repo.001)
 on:
   workflow_dispatch:
     inputs:
-      ci_run:
+      run_ci:
         description: "CI source: none = no CI stage, PR = check a pull request, main = Kotlin tests + lint on main"
         type: choice
         options:
@@ -97,7 +97,7 @@ on:
         default: "none"
         required: true
       pr_number:
-        description: "Only when ci_run = PR: specific PR number (empty = automatic latest non-draft selection)"
+        description: "Only when run_ci = PR: specific PR number (empty = automatic latest non-draft selection)"
         type: string
         required: false
         default: ""
@@ -143,7 +143,7 @@ jobs:
     # A dispatch runs this stage only when its own input is set, like every other
     # stage — a build-only dispatch no longer pays for the Python suite and pre-flight
     # validation it does not need.
-    if: inputs.update_datasets && inputs.ci_run != 'PR'
+    if: inputs.update_datasets && inputs.run_ci != 'PR'
     runs-on: ubuntu-latest
     # 45: the image stage downloads the full icon catalogue on top of the per-hero
     # text passes.
@@ -312,9 +312,9 @@ jobs:
   # never costs a debug assembly.
   ci:
     name: Kotlin tests and lint
-    # A dispatch is independent: selecting `ci_run = main` is the only way to run
+    # A dispatch is independent: selecting `run_ci = main` is the only way to run
     # the tests there.
-    if: inputs.ci_run == 'main'
+    if: inputs.run_ci == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -408,7 +408,7 @@ jobs:
         run: python3 -m support.scripts.ci.ci_summary >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
-  # PR CI mode — runs when `ci_run = PR`, and only then. The selection
+  # PR CI mode — runs when `run_ci = PR`, and only then. The selection
   # step picks the PR: an explicit `pr_number` when given, otherwise the
   # latest-updated open PR that is not a draft. It then checks out the PR's
   # merge ref of repo.001 (the PR tested on top of the current main, like
@@ -420,7 +420,7 @@ jobs:
   # credentials — the checkout is read-only.
   pr-ci:
     name: PR CI (repo.001)
-    if: inputs.ci_run == 'PR'
+    if: inputs.run_ci == 'PR'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
@@ -557,7 +557,7 @@ jobs:
   pr-ci-kotlin:
     name: PR CI Kotlin tests and lint
     needs: [pr-ci]
-    if: inputs.ci_run == 'PR' && needs.pr-ci.outputs.docs_only == 'false'
+    if: inputs.run_ci == 'PR' && needs.pr-ci.outputs.docs_only == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -622,7 +622,7 @@ jobs:
     # The dispatch branch remains independent: ticking `run_build` runs this job even if
     # the other stages were unticked or failed; the publish steps below still require this
     # job's build and hardening steps to have succeeded (their `success()` guard).
-    if: always() && inputs.run_build && inputs.ci_run != 'PR'
+    if: always() && inputs.run_build && inputs.run_ci != 'PR'
     runs-on: ubuntu-latest
     # One job now builds and publishes, so its cap covers the setup, build, hardening and
     # uploads that used to be split across two 45-minute jobs.
