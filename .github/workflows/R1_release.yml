@@ -46,6 +46,10 @@ name: R1 release (repo.001)
 #   [x] list_open_prs       side stage: write all open PRs of repo.001 to
 #                           .github/open-PR.md and commit it to repo.runner main
 #                           (unchecked)
+#   [x] pr_number           PR CI mode: full pull-request check (Python tooling +
+#                           asset validation + Kotlin tests + lint) on
+#                           refs/pull/<number>/merge of repo.001, instead of the
+#                           usual stages (empty)
 #   [x] update_datasets     assets: refresh the datasets and commit them to repo.001 main
 #                           (unchecked)
 #   [x] run_ci              ci: Kotlin unit tests and the lint pass                 (unchecked)
@@ -54,6 +58,13 @@ name: R1 release (repo.001)
 #   [yes/no] publish_release  build only: its final publish steps (release page on
 #                           repo.001 and private dataset server). It never starts
 #                           `build`; it runs inside it. (default yes)
+#
+# PR CI mode: setting `pr_number` makes the assets/ci/build jobs skip
+# automatically (their conditions require an empty `pr_number`), so a dispatch
+# with only `pr_number` filled runs nothing but the PR check — no build, no
+# publish, no dataset commits. The check runs on the PR's merge ref on top of
+# the current main, like repo.001's own pull_request CI. `list_open_prs` is
+# independent and can be combined with any mode.
 #
 # So a dispatch with the form untouched builds the app and publishes it; unticking
 # `run_build` while leaving `publish_release` on `yes` skips the build job — and with it
@@ -80,6 +91,11 @@ on:
         type: boolean
         required: true
         default: false
+      pr_number:
+        description: "PR CI mode: run the full pull-request check (Python tooling + asset validation + Kotlin tests + lint) on this repo.001 PR number (refs/pull/<number>/merge). assets/ci/build skip automatically while set — fill only this field"
+        type: string
+        required: false
+        default: ""
       update_datasets:
         description: "assets stage: refresh the datasets (text and images) and commit them to repo.001 main — dispatch from main"
         type: boolean
@@ -127,7 +143,7 @@ jobs:
     # A dispatch runs this stage only when its own input is set, like every other
     # stage — a build-only dispatch no longer pays for the Python suite and pre-flight
     # validation it does not need.
-    if: inputs.update_datasets
+    if: inputs.update_datasets && inputs.pr_number == ''
     runs-on: ubuntu-latest
     # 45: the image stage downloads the full icon catalogue on top of the per-hero
     # text passes.
@@ -297,7 +313,7 @@ jobs:
   ci:
     name: Kotlin tests and lint
     # A dispatch is independent: ticking `ci` is the only way to run the tests there.
-    if: inputs.run_ci
+    if: inputs.run_ci && inputs.pr_number == ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -391,6 +407,107 @@ jobs:
         run: python3 -m support.scripts.ci.ci_summary >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
+  # PR CI mode — runs when `pr_number` is set, and only then. Checks out the
+  # PR's merge ref of repo.001 (the PR tested on top of the current main, like
+  # repo.001's own pull_request CI) and runs the full pull-request gate:
+  # Python tooling tests + asset validation + digest verification, then Kotlin
+  # unit tests + lint. No release build, no publishing, no dataset commits, and
+  # no persisted git credentials — the checkout is read-only.
+  pr-ci:
+    name: PR CI (repo.001)
+    if: inputs.pr_number != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Require dispatch from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run PR CI from main; the workflow file is read from repo.runner main."
+          exit 1
+
+      - name: Validate the PR number
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          GH_TOKEN: ${{ secrets.GH_ORG }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "::error::pr_number must be a numeric PR number of heighxomium/repo.001 (e.g. 251)."; exit 1; }
+          gh api "repos/heighxomium/repo.001/pulls/$PR_NUMBER" --jq '.number' > /dev/null || { echo "::error::PR #$PR_NUMBER does not exist in heighxomium/repo.001."; exit 1; }
+          echo "PR CI target: heighxomium/repo.001 PR #$PR_NUMBER (refs/pull/$PR_NUMBER/merge)"
+
+      - name: Checkout the PR merge ref of repo.001
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: heighxomium/repo.001
+          ref: refs/pull/${{ inputs.pr_number }}/merge
+          token: ${{ secrets.GH_ORG }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Install the Python linter
+        run: python3 -m pip install --disable-pip-version-check "ruff==0.17.6"
+
+      - name: Lint the Python tooling
+        run: ruff check support
+
+      - name: Run the Python unit tests
+        run: python3 -m unittest discover -s support/scripts/tests -t . -p 'test_*.py'
+
+      - name: Validate bundled assets
+        run: python3 -m support.scripts.validation.validate_assets
+
+      # The app checks its own bundled files against `integrity/bundled.sha256`, so a
+      # manifest that no longer describes the tree would mark every honest install as
+      # modified at launch. CI fails here instead, before anything is built.
+      - name: Verify the bundled asset digests
+        run: python3 -m support.scripts.security.asset_digests
+
+      # The shared toolchain action, resolved from the PR checkout at the workspace
+      # root. Unit tests and lint never build the native sentinel, so this job takes
+      # the non-native variant and installs no NDK/CMake.
+      - name: Set up the Android toolchain (no native components)
+        uses: ./.github/actions/android-setup
+        with:
+          native_components: "false"
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x gradlew
+
+      - name: Unit tests and lint
+        env:
+          TASKS: ":app:testDebugUnitTest :app:lintDebug"
+        run: |
+          set -o pipefail
+          # `if` is errexit-exempt (this script runs under bash -e), so a failing
+          # Gradle lands in the else branch instead of aborting the whole step.
+          if ./gradlew --no-daemon $TASKS 2>&1 | tee "$RUNNER_TEMP/gradle.log"; then
+            exit 0
+          else
+            status=$?
+          fi
+          echo "::error::Gradle failed with exit code $status. Key log lines:"
+          grep -E '^(e: |> Task .* FAILED|FAILURE:|.* FAILED$)' "$RUNNER_TEMP/gradle.log" | tail -n 12 || true
+          # The root cause of a failed task lives under "What went wrong" as indented
+          # lines the pattern above never matches.
+          grep -A 8 'What went wrong' "$RUNNER_TEMP/gradle.log" | head -n 14 || true
+          # A daemon or worker can terminate without Gradle's normal failure markers;
+          # keep a bounded tail so the check still explains the failure.
+          tail -n 40 "$RUNNER_TEMP/gradle.log"
+          exit "$status"
+
+      # Storage-free diagnostics: test totals and failures, lint findings. Always
+      # exits 0 so it cannot change the job's conclusion
+      # (support/scripts/ci/ci_summary.py).
+      - name: Summarise unit tests and lint
+        if: always()
+        run: python3 -m support.scripts.ci.ci_summary >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
   # Side stage: list open PRs — writes .github/open-PR.md in THIS repository
   # (repo.runner) with every open PR of repo.001 and commits it to repo.runner
   # main, so the list is visible in the public runner repository. Independent of
@@ -449,7 +566,7 @@ jobs:
     # The dispatch branch remains independent: ticking `run_build` runs this job even if
     # the other stages were unticked or failed; the publish steps below still require this
     # job's build and hardening steps to have succeeded (their `success()` guard).
-    if: always() && inputs.run_build
+    if: always() && inputs.run_build && inputs.pr_number == ''
     runs-on: ubuntu-latest
     # One job now builds and publishes, so its cap covers the setup, build, hardening and
     # uploads that used to be split across two 45-minute jobs.
