@@ -1,4 +1,4 @@
-name: R1 Supabase (repo.001)
+name: R1 Supabase
 
 # Migration of heighxomium/repo.001's .github/workflows/supabase.yml into this public
 # runner repository (repo.runner). Naming convention: R<org repo number>_<workflow-name>.
