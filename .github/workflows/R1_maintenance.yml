@@ -1,0 +1,97 @@
+name: R1 maintenance (repo.001)
+
+# Migration of heighxomium/repo.001's .github/workflows/maintenance.yml into this public
+# runner repository (repo.runner). Naming convention: R<org repo number>_<workflow-name>.
+#
+# Differences from the original, all required by the cross-repository setup:
+#
+# - The job checks out heighxomium/repo.001 at the workspace root with the GH_ORG secret,
+#   so `python3 -m support.scripts.maintenance.delete_old_releases` resolves as in repo.001.
+# - REPO is pinned to heighxomium/repo.001. The original used `${{ github.repository }}`,
+#   which in this repository would be heighxomium/repo.runner — running the cleanup there
+#   would delete the runner's own releases, not repo.001's.
+# - The cleanup token secret is R1_CLEANUP_TOKEN (the original's `TOKEN`). The script
+#   deletes releases and tags through the GitHub API with this token, so it needs
+#   write access to heighxomium/repo.001; no GITHUB_TOKEN permission is required and the
+#   checkout does not persist credentials.
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep_releases:
+        description: "Minimum stable releases to keep"
+        type: choice
+        default: "3"
+        options:
+          - "0"
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+          - "5"
+          - "6"
+          - "7"
+          - "8"
+          - "9"
+          - "10"
+          - "keep all"
+      pre_releases:
+        description: "Pre-releases"
+        type: choice
+        default: "delete all"
+        options:
+          - "delete all"
+          - "keep latest 1"
+          - "keep latest 2"
+          - "keep latest 3"
+          - "keep latest 5"
+          - "keep all"
+      drafts:
+        description: "Drafts"
+        type: choice
+        default: "delete all"
+        options:
+          - "delete all"
+          - "keep latest 1"
+          - "keep latest 2"
+          - "keep latest 3"
+          - "keep latest 5"
+          - "keep all"
+      dry_run:
+        description: "Only log what would be deleted"
+        type: boolean
+        default: false
+      confirm_delete_all:
+        description: "Confirm deleting ALL stable, pre-releases, and drafts (only needed for that combo)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  maintenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: r1-maintenance
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: heighxomium/repo.001
+          ref: main
+          token: ${{ secrets.GH_ORG }}
+          persist-credentials: false
+
+      - name: Delete old releases, pre-releases, drafts, and their tags
+        env:
+          CLEANUP_TOKEN: ${{ secrets.R1_CLEANUP_TOKEN }}
+          REPO: heighxomium/repo.001
+          KEEP_RELEASES: ${{ inputs.keep_releases }}
+          PRE_RELEASES: ${{ inputs.pre_releases }}
+          DRAFTS: ${{ inputs.drafts }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          CONFIRM_DELETE_ALL: ${{ inputs.confirm_delete_all }}
+          PYTHONUNBUFFERED: "1"
+        run: python3 -m support.scripts.maintenance.delete_old_releases
