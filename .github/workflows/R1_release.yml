@@ -44,12 +44,12 @@ name: R1 release (repo.001)
 #
 # Input -> job, one input per stage:
 #
+#   [x] update_datasets     assets: refresh the datasets and commit them to repo.001 main
+#                           (unchecked)
 #   [x] run_ci              CI source: none = no CI stage (default), PR = check a
 #                           pull request, main = Kotlin tests + lint on main
 #   [x] pr_number           Only when run_ci = PR: specific PR number to check
 #                           instead of the automatic latest selection (empty)
-#   [x] update_datasets     assets: refresh the datasets and commit them to repo.001 main
-#                           (unchecked)
 #   [x] run_build           build: the debug APK, or the release APK/AAB and the hardening
 #                           gate instead when `publish_release` is yes              (checked)
 #   [yes/no] publish_release  build only: its final publish steps (release page on
@@ -87,6 +87,11 @@ name: R1 release (repo.001)
 on:
   workflow_dispatch:
     inputs:
+      update_datasets:
+        description: "Update datasets and commit them to repo.001 main"
+        type: boolean
+        required: true
+        default: false
       run_ci:
         description: "CI source: none = no CI stage, PR = check a pull request, main = Kotlin tests + lint on main"
         type: choice
@@ -101,11 +106,6 @@ on:
         type: string
         required: false
         default: ""
-      update_datasets:
-        description: "Update datasets and commit them to repo.001 main"
-        type: boolean
-        required: true
-        default: false
       run_build:
         description: "Build the APK (untick to skip build + publishing)"
         type: boolean
