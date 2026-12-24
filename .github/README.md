@@ -2,6 +2,14 @@
 
 Public GitHub Actions runner for the repositories.
 
+## Repositories
+
+Here's the repository list and their description.
+
+| Repository | Prefix | Project Name|
+| --- | --- | --- |
+| repo.001 | R1 | MLBB Plus |
+
 ## Required secrets
 
 Configure read/publish tokens as repository secrets or grant the selected Actions environment access to them.
