@@ -43,6 +43,9 @@ name: R1 release (repo.001)
 #
 # Input -> job, one input per stage:
 #
+#   [x] list_open_prs       side stage: write all open PRs of repo.001 to
+#                           .github/open-PR.md and commit it to repo.runner main
+#                           (unchecked)
 #   [x] update_datasets     assets: refresh the datasets and commit them to repo.001 main
 #                           (unchecked)
 #   [x] run_ci              ci: Kotlin unit tests and the lint pass                 (unchecked)
@@ -72,6 +75,11 @@ name: R1 release (repo.001)
 on:
   workflow_dispatch:
     inputs:
+      list_open_prs:
+        description: "List all open PRs of repo.001 into .github/open-PR.md and commit it to repo.runner main — dispatch from main"
+        type: boolean
+        required: true
+        default: false
       update_datasets:
         description: "assets stage: refresh the datasets (text and images) and commit them to repo.001 main — dispatch from main"
         type: boolean
@@ -381,6 +389,55 @@ jobs:
       - name: Summarise unit tests and lint
         if: always()
         run: python3 -m support.scripts.ci.ci_summary >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Side stage: list open PRs — writes .github/open-PR.md in THIS repository
+  # (repo.runner) with every open PR of repo.001 and commits it to repo.runner
+  # main, so the list is visible in the public runner repository. Independent of
+  # the assets/ci/build pipeline: it runs when its own checkbox is ticked and
+  # pushes nothing to repo.001. The file has no timestamp, so an unchanged PR
+  # list produces no commit.
+  open-prs:
+    name: Open PR list (repo.001)
+    if: inputs.list_open_prs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The generated file is committed back to this repository; reading repo.001's
+    # PRs uses the GH_ORG token in the script step, not GITHUB_TOKEN.
+    permissions:
+      contents: write
+    steps:
+      - name: Require dispatch from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run the open PR list update from main; the file is committed directly to repo.runner main."
+          exit 1
+
+      # Check out THIS repository (repo.runner), not repo.001: the generated file
+      # is committed back to it. The default checkout credentials can push because
+      # of the contents: write permission above.
+      - name: Checkout repo.runner
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+
+      - name: Write .github/open-PR.md with the open PRs of repo.001
+        env:
+          GH_TOKEN: ${{ secrets.GH_ORG }}
+        run: python3 scripts/list_open_prs.py
+
+      - name: Commit open-PR.md to repo.runner main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -- .github/open-PR.md
+          if git diff --cached --quiet; then
+            echo "open-PR.md is unchanged; nothing to commit."
+          else
+            git commit -m "Update open PR list of repo.001"
+            git push origin HEAD:refs/heads/main
+          fi
 
   # ---------------------------------------------------------------------------
   # Stage 3: build — a debug APK, or a release APK/AAB plus hardening gate and the
