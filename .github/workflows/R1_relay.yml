@@ -1,4 +1,4 @@
-name: R1 relay (repo.001 CircleCI events)
+name: R1 Relay Events (CircleCI)
 
 # Receives the repository_dispatch events that heighxomium/repo.001's CircleCI
 # relay (.circleci/config.yml) sends to this repository, and re-dispatches
