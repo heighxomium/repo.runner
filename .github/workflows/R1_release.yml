@@ -550,13 +550,6 @@ jobs:
 
           PY
 
-      # Storage-free diagnostics: test totals and failures, lint findings. Always
-      # exits 0 so it cannot change the job's conclusion
-      # (support/scripts/ci/ci_summary.py).
-      - name: Summarise unit tests and lint
-        if: always() && steps.select.outputs.pr_number != ''
-        run: python3 -m support.scripts.ci.ci_summary >> "$GITHUB_STEP_SUMMARY"
-
   # ---------------------------------------------------------------------------
   # PR CI Kotlin stage — stands down for docs-only PRs (and when no PR was
   # selected), exactly like the `ci` job of repo.001's own pull_request flow.
