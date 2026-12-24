@@ -313,7 +313,7 @@ jobs:
       # tests and lint never build the native sentinel, so this job takes the non-native
       # variant and installs no NDK/CMake.
       - name: Set up the Android toolchain (no native components)
-        uses: heighxomium/repo.runner/.github/actions/android-setup@b83d2a258682b4dbb8a3054c6220728f49485ea5
+        uses: heighxomium/repo.runner/.github/actions/R1_android-setup@b1a8f904ce14fe364e97bd9c9668d35daa374a07
         with:
           native_components: "false"
 
@@ -452,7 +452,7 @@ jobs:
       - name: Stamp the release version
         id: version
         if: steps.mode.outputs.publish == 'true'
-        uses: heighxomium/repo.runner/.github/actions/release-version@b83d2a258682b4dbb8a3054c6220728f49485ea5
+        uses: heighxomium/repo.runner/.github/actions/R1_release-version@b1a8f904ce14fe364e97bd9c9668d35daa374a07
 
       # The committed keystore in app/keystore/ is the public TEST key: it proves a build
       # verifies, and nothing more. A publishable build needs the real upload key, which
@@ -496,7 +496,7 @@ jobs:
       # sentinel, Gradle; versions and the SDK cache live there). Same cross-repo,
       # SHA-pinned reference as in `ci`.
       - name: Set up the Android toolchain
-        uses: heighxomium/repo.runner/.github/actions/android-setup@b83d2a258682b4dbb8a3054c6220728f49485ea5
+        uses: heighxomium/repo.runner/.github/actions/R1_android-setup@b1a8f904ce14fe364e97bd9c9668d35daa374a07
 
       - name: Ensure Gradle wrapper is executable
         run: chmod +x gradlew
