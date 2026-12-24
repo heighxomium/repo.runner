@@ -1,4 +1,4 @@
-name: R1 maintenance (repo.001)
+name: R1 Maintenance
 
 # Migration of heighxomium/repo.001's .github/workflows/maintenance.yml into this public
 # runner repository (repo.runner). Naming convention: R<org repo number>_<workflow-name>.
