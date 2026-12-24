@@ -43,9 +43,11 @@ name: R1 release (repo.001)
 #
 # Input -> job, one input per stage:
 #
-#   [x] list_open_prs       side stage: write all open PRs of repo.001 to
-#                           .github/open-PR.md and commit it to repo.runner main
-#                           (unchecked)
+#   [x] run_pr_ci           PR CI mode: check the latest-updated open non-draft PR
+#                           of repo.001 (or `pr_number` below); docs-only PRs skip
+#                           the Kotlin tests and lint              (unchecked)
+#   [x] pr_number           PR CI mode only: specific PR number to check instead
+#                           of the automatic latest selection (empty)
 #   [x] update_datasets     assets: refresh the datasets and commit them to repo.001 main
 #                           (unchecked)
 #   [x] run_ci              ci: Kotlin unit tests and the lint pass                 (unchecked)
@@ -54,6 +56,16 @@ name: R1 release (repo.001)
 #   [yes/no] publish_release  build only: its final publish steps (release page on
 #                           repo.001 and private dataset server). It never starts
 #                           `build`; it runs inside it. (default yes)
+#
+# PR CI mode: setting `run_pr_ci` makes the assets/ci/build jobs skip
+# automatically (their conditions require it to be unticked), so a dispatch with
+# only `run_pr_ci` ticked runs nothing but the PR check — no build, no publish,
+# no dataset commits. The PR is selected automatically (latest-updated open
+# non-draft) unless `pr_number` names one. Changed files are classified with
+# repo.001's own `affects_ci` rules on the PR's merge ref on top of the current
+# main: a docs-only PR stands down the Kotlin stage (`pr-ci-kotlin` skips), other
+# PRs run it. Detection fails open — an unreadable or very large diff runs the
+# full check.
 #
 # So a dispatch with the form untouched builds the app and publishes it; unticking
 # `run_build` while leaving `publish_release` on `yes` skips the build job — and with it
@@ -75,30 +87,35 @@ name: R1 release (repo.001)
 on:
   workflow_dispatch:
     inputs:
-      list_open_prs:
-        description: "List all open PRs of repo.001 into .github/open-PR.md and commit it to repo.runner main — dispatch from main"
+      run_pr_ci:
+        description: "PR CI: check latest open non-draft PR (docs-only skips Kotlin tests)"
         type: boolean
         required: true
         default: false
+      pr_number:
+        description: "PR CI only: specific PR number (empty = automatic selection)"
+        type: string
+        required: false
+        default: ""
       update_datasets:
-        description: "assets stage: refresh the datasets (text and images) and commit them to repo.001 main — dispatch from main"
+        description: "Update datasets and commit them to repo.001 main"
         type: boolean
         required: true
         default: false
       run_ci:
-        description: "ci stage: Kotlin unit tests and the lint pass"
+        description: "Kotlin unit tests and lint"
         type: boolean
         required: true
         default: false
       run_build:
-        description: "build stage (on by default): assemble the APK — untick to skip the build and with it publishing"
+        description: "Build the APK (untick to skip build + publishing)"
         type: boolean
         required: true
         default: true
       # The only dropdown: it gates only the publish steps at the end of `build`, so
       # `run_build` above is on by default — unticking it skips the job and nothing publishes.
       publish_release:
-        description: "Publish at the end of build: upload the APK/AAB to the repo.001 release page and the dataset generation to the private data server (needs run_build; set no for a build-only dispatch)"
+        description: "Publish release page + dataset after build (needs run_build)"
         type: choice
         options:
           - "no"
@@ -127,7 +144,7 @@ jobs:
     # A dispatch runs this stage only when its own input is set, like every other
     # stage — a build-only dispatch no longer pays for the Python suite and pre-flight
     # validation it does not need.
-    if: inputs.update_datasets
+    if: inputs.update_datasets && inputs.run_pr_ci == false
     runs-on: ubuntu-latest
     # 45: the image stage downloads the full icon catalogue on top of the per-hero
     # text passes.
@@ -297,7 +314,7 @@ jobs:
   ci:
     name: Kotlin tests and lint
     # A dispatch is independent: ticking `ci` is the only way to run the tests there.
-    if: inputs.run_ci
+    if: inputs.run_ci && inputs.run_pr_ci == false
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -391,53 +408,216 @@ jobs:
         run: python3 -m support.scripts.ci.ci_summary >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
-  # Side stage: list open PRs — writes .github/open-PR.md in THIS repository
-  # (repo.runner) with every open PR of repo.001 and commits it to repo.runner
-  # main, so the list is visible in the public runner repository. Independent of
-  # the assets/ci/build pipeline: it runs when its own checkbox is ticked and
-  # pushes nothing to repo.001. The file has no timestamp, so an unchanged PR
-  # list produces no commit.
-  open-prs:
-    name: Open PR list (repo.001)
-    if: inputs.list_open_prs
+  # PR CI mode — runs when `run_pr_ci` is ticked, and only then. The selection
+  # step picks the PR: an explicit `pr_number` when given, otherwise the
+  # latest-updated open PR that is not a draft. It then checks out the PR's
+  # merge ref of repo.001 (the PR tested on top of the current main, like
+  # repo.001's own pull_request CI), runs the Python side of the pull-request
+  # gate (tooling tests + asset validation + digest verification), and detects
+  # whether the PR is docs-only with repo.001's own `affects_ci` path rules.
+  # The Kotlin stage is a separate job that stands down for docs-only PRs.
+  # No release build, no publishing, no dataset commits, and no persisted git
+  # credentials — the checkout is read-only.
+  pr-ci:
+    name: PR CI (repo.001)
+    if: inputs.run_pr_ci
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    # The generated file is committed back to this repository; reading repo.001's
-    # PRs uses the GH_ORG token in the script step, not GITHUB_TOKEN.
-    permissions:
-      contents: write
+    timeout-minutes: 60
+    outputs:
+      pr_number: ${{ steps.select.outputs.pr_number }}
+      docs_only: ${{ steps.docs.outputs.docs_only }}
     steps:
       - name: Require dispatch from main
         if: github.ref != 'refs/heads/main'
         run: |
-          echo "::error::Run the open PR list update from main; the file is committed directly to repo.runner main."
+          echo "::error::Run PR CI from main; the workflow file is read from repo.runner main."
           exit 1
 
-      # Check out THIS repository (repo.runner), not repo.001: the generated file
-      # is committed back to it. The default checkout credentials can push because
-      # of the contents: write permission above.
-      - name: Checkout repo.runner
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: main
-
-      - name: Write .github/open-PR.md with the open PRs of repo.001
+      - name: Select the PR to check
+        id: select
         env:
+          PR_NUMBER_INPUT: ${{ inputs.pr_number }}
           GH_TOKEN: ${{ secrets.GH_ORG }}
-        run: python3 scripts/list_open_prs.py
-
-      - name: Commit open-PR.md to repo.runner main
+        shell: bash
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -- .github/open-PR.md
-          if git diff --cached --quiet; then
-            echo "open-PR.md is unchanged; nothing to commit."
-          else
-            git commit -m "Update open PR list of repo.001"
-            git push origin HEAD:refs/heads/main
+          if [ -n "$PR_NUMBER_INPUT" ]; then
+            [[ "$PR_NUMBER_INPUT" =~ ^[0-9]+$ ]] || { echo "::error::pr_number must be a numeric PR number of heighxomium/repo.001 (e.g. 251)."; exit 1; }
+            gh api "repos/heighxomium/repo.001/pulls/$PR_NUMBER_INPUT" --jq '.number' > /dev/null || { echo "::error::PR #$PR_NUMBER_INPUT does not exist in heighxomium/repo.001."; exit 1; }
+            echo "pr_number=$PR_NUMBER_INPUT" >> "$GITHUB_OUTPUT"
+            echo "PR CI target (explicit): heighxomium/repo.001 PR #$PR_NUMBER_INPUT"
+            exit 0
           fi
+          # No number given: the latest-updated open PR that is not a draft.
+          latest=$(gh api 'repos/heighxomium/repo.001/pulls?state=open&sort=updated&direction=desc&per_page=100' --jq '.[] | select(.draft == false) | .number' | head -n 1)
+          if [ -z "$latest" ]; then
+            echo "::notice::No open non-draft PRs in heighxomium/repo.001; nothing to check."
+            echo "pr_number=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "pr_number=$latest" >> "$GITHUB_OUTPUT"
+          echo "PR CI target (latest open non-draft): heighxomium/repo.001 PR #$latest"
+
+      - name: Checkout the PR merge ref of repo.001
+        if: steps.select.outputs.pr_number != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: heighxomium/repo.001
+          ref: refs/pull/${{ steps.select.outputs.pr_number }}/merge
+          token: ${{ secrets.GH_ORG }}
+          persist-credentials: false
+
+      - name: Set up Python
+        if: steps.select.outputs.pr_number != ''
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Install the Python linter
+        if: steps.select.outputs.pr_number != ''
+        run: python3 -m pip install --disable-pip-version-check "ruff==0.17.6"
+
+      - name: Lint the Python tooling
+        if: steps.select.outputs.pr_number != ''
+        run: ruff check support
+
+      - name: Run the Python unit tests
+        if: steps.select.outputs.pr_number != ''
+        run: python3 -m unittest discover -s support/scripts/tests -t . -p 'test_*.py'
+
+      - name: Validate bundled assets
+        if: steps.select.outputs.pr_number != ''
+        run: python3 -m support.scripts.validation.validate_assets
+
+      # The app checks its own bundled files against `integrity/bundled.sha256`, so a
+      # manifest that no longer describes the tree would mark every honest install as
+      # modified at launch. CI fails here instead, before anything is built.
+      - name: Verify the bundled asset digests
+        if: steps.select.outputs.pr_number != ''
+        run: python3 -m support.scripts.security.asset_digests
+
+      # Docs-only detection with repo.001's own path rules: import `affects_ci`
+      # from the checked-out PR tree and classify the PR's changed files, listed
+      # through the API. Detection fails open — an unreadable or very large diff
+      # is treated as not docs-only, so the Kotlin stage still runs.
+      - name: Detect whether the PR is docs only
+        id: docs
+        if: steps.select.outputs.pr_number != ''
+        env:
+          PR_NUMBER: ${{ steps.select.outputs.pr_number }}
+          GH_TOKEN: ${{ secrets.GH_ORG }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          from support.scripts.ci.pr_changes import affects_ci
+
+          pr = os.environ["PR_NUMBER"]
+          token = os.environ["GH_TOKEN"]
+          files = []
+
+          def fetch_files(page):
+              url = (f"https://api.github.com/repos/heighxomium/repo.001/pulls/{pr}/files"
+                     f"?per_page=100&page={page}")
+              request = urllib.request.Request(url, headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "repo.runner-pr-ci",
+              })
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return json.load(response)
+
+          try:
+              complete = False
+              for page in (1, 2, 3):
+                  batch = fetch_files(page)
+                  files.extend(batch)
+                  if len(batch) < 100:
+                      complete = True
+                      break
+              docs_only = complete and bool(files) and not any(
+                  affects_ci(f["filename"]) for f in files)
+          except Exception as error:  # fail open: run the full check
+              print(f"WARNING: docs-only detection failed ({error}); running the full check")
+              docs_only = False
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"docs_only={'true' if docs_only else 'false'}\n")
+          print(f"Docs only: {str(docs_only).lower()} ({len(files)} file(s) changed)")
+
+          PY
+
+      # Storage-free diagnostics: test totals and failures, lint findings. Always
+      # exits 0 so it cannot change the job's conclusion
+      # (support/scripts/ci/ci_summary.py).
+      - name: Summarise unit tests and lint
+        if: always() && steps.select.outputs.pr_number != ''
+        run: python3 -m support.scripts.ci.ci_summary >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # PR CI Kotlin stage — stands down for docs-only PRs (and when no PR was
+  # selected), exactly like the `ci` job of repo.001's own pull_request flow.
+  # Runs on the same merge ref the Python stage just checked.
+  pr-ci-kotlin:
+    name: PR CI Kotlin tests and lint
+    needs: [pr-ci]
+    if: inputs.run_pr_ci && needs.pr-ci.outputs.docs_only == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Require dispatch from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run PR CI from main; the workflow file is read from repo.runner main."
+          exit 1
+
+      - name: Checkout the PR merge ref of repo.001
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: heighxomium/repo.001
+          ref: refs/pull/${{ needs.pr-ci.outputs.pr_number }}/merge
+          token: ${{ secrets.GH_ORG }}
+          persist-credentials: false
+
+      # The shared toolchain action, resolved from the PR checkout at the workspace
+      # root. Unit tests and lint never build the native sentinel, so this job takes
+      # the non-native variant and installs no NDK/CMake.
+      - name: Set up the Android toolchain (no native components)
+        uses: ./.github/actions/android-setup
+        with:
+          native_components: "false"
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x gradlew
+
+      - name: Unit tests and lint
+        env:
+          TASKS: ":app:testDebugUnitTest :app:lintDebug"
+        run: |
+          set -o pipefail
+          # `if` is errexit-exempt (this script runs under bash -e), so a failing
+          # Gradle lands in the else branch instead of aborting the whole step.
+          if ./gradlew --no-daemon $TASKS 2>&1 | tee "$RUNNER_TEMP/gradle.log"; then
+            exit 0
+          else
+            status=$?
+          fi
+          echo "::error::Gradle failed with exit code $status. Key log lines:"
+          grep -E '^(e: |> Task .* FAILED|FAILURE:|.* FAILED$)' "$RUNNER_TEMP/gradle.log" | tail -n 12 || true
+          # The root cause of a failed task lives under "What went wrong" as indented
+          # lines the pattern above never matches.
+          grep -A 8 'What went wrong' "$RUNNER_TEMP/gradle.log" | head -n 14 || true
+          # A daemon or worker can terminate without Gradle's normal failure markers;
+          # keep a bounded tail so the check still explains the failure.
+          tail -n 40 "$RUNNER_TEMP/gradle.log"
+          exit "$status"
+
+      - name: Summarise unit tests and lint
+        if: always()
+        run: python3 -m support.scripts.ci.ci_summary >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
   # Stage 3: build — a debug APK, or a release APK/AAB plus hardening gate and the
@@ -449,7 +629,7 @@ jobs:
     # The dispatch branch remains independent: ticking `run_build` runs this job even if
     # the other stages were unticked or failed; the publish steps below still require this
     # job's build and hardening steps to have succeeded (their `success()` guard).
-    if: always() && inputs.run_build
+    if: always() && inputs.run_build && inputs.run_pr_ci == false
     runs-on: ubuntu-latest
     # One job now builds and publishes, so its cap covers the setup, build, hardening and
     # uploads that used to be split across two 45-minute jobs.
