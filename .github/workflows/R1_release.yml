@@ -10,8 +10,8 @@ name: R1 release (repo.001)
 #   is workflow_dispatch-only and the original's change-detection jobs (android_changes,
 #   changes) are gone along with those triggers. Every run builds repo.001's main.
 # - Every job checks out heighxomium/repo.001 into the workspace root using the GH_ORG
-#   secret, so all relative paths (./gradlew, python3 -m support.scripts...) resolve
-#   exactly as they do in repo.001. The support scripts are
+#   secret, so all relative paths (./gradlew, ./.github/actions/..., python3 -m
+#   support.scripts...) resolve exactly as they do in repo.001. The support scripts are
 #   untouched: their __file__-based roots and the change scripts' GITHUB_WORKSPACE git
 #   cwd both point at the repo.001 checkout.
 # - Secrets hold the repo.001 values under the runner's R1_ prefix: R1_P12, R1_PASS,
@@ -307,13 +307,11 @@ jobs:
           python-version: "3.12"
 
       # The shared toolchain action (JDK, pinned SDK, Gradle — versions and the SDK cache
-      # live there). The action is this repository's own, referenced cross-repo and
-      # pinned by commit SHA like every third-party action here; to change the
-      # toolchain, commit the action update and bump the SHA in this file. Unit
+      # live there). It resolves from the repo.001 checkout at the workspace root. Unit
       # tests and lint never build the native sentinel, so this job takes the non-native
       # variant and installs no NDK/CMake.
       - name: Set up the Android toolchain (no native components)
-        uses: heighxomium/repo.runner/.github/actions/android-setup@b83d2a258682b4dbb8a3054c6220728f49485ea5
+        uses: ./.github/actions/android-setup
         with:
           native_components: "false"
 
@@ -452,7 +450,7 @@ jobs:
       - name: Stamp the release version
         id: version
         if: steps.mode.outputs.publish == 'true'
-        uses: heighxomium/repo.runner/.github/actions/release-version@b83d2a258682b4dbb8a3054c6220728f49485ea5
+        uses: ./.github/actions/release-version
 
       # The committed keystore in app/keystore/ is the public TEST key: it proves a build
       # verifies, and nothing more. A publishable build needs the real upload key, which
@@ -493,10 +491,10 @@ jobs:
         run: python3 -m support.scripts.security.pin_signer
 
       # The shared toolchain action (JDK, pinned SDK incl. NDK/CMake for the native
-      # sentinel, Gradle; versions and the SDK cache live there). Same cross-repo,
-      # SHA-pinned reference as in `ci`.
+      # sentinel, Gradle; versions and the SDK cache live there), resolved from the
+      # repo.001 checkout at the workspace root.
       - name: Set up the Android toolchain
-        uses: heighxomium/repo.runner/.github/actions/android-setup@b83d2a258682b4dbb8a3054c6220728f49485ea5
+        uses: ./.github/actions/android-setup
 
       - name: Ensure Gradle wrapper is executable
         run: chmod +x gradlew
