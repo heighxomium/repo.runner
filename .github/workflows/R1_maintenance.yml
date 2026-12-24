@@ -10,9 +10,10 @@ name: R1 maintenance (repo.001)
 # - REPO is pinned to heighxomium/repo.001. The original used `${{ github.repository }}`,
 #   which in this repository would be heighxomium/repo.runner — running the cleanup there
 #   would delete the runner's own releases, not repo.001's.
-# - The cleanup token secret is R1_CLEANUP_TOKEN (the original's `TOKEN`). The script
-#   deletes releases and tags through the GitHub API with this token, so it needs
-#   write access to heighxomium/repo.001; no GITHUB_TOKEN permission is required and the
+# - The cleanup token is GH_ORG (the original's `TOKEN` secret). The script
+#   deletes releases and tags through the GitHub API with this token, so GH_ORG
+#   needs write access to heighxomium/repo.001 — the same access the release
+#   workflow already requires; no GITHUB_TOKEN permission is needed and the
 #   checkout does not persist credentials.
 
 on:
@@ -86,7 +87,7 @@ jobs:
 
       - name: Delete old releases, pre-releases, drafts, and their tags
         env:
-          CLEANUP_TOKEN: ${{ secrets.R1_CLEANUP_TOKEN }}
+          CLEANUP_TOKEN: ${{ secrets.GH_ORG }}
           REPO: heighxomium/repo.001
           KEEP_RELEASES: ${{ inputs.keep_releases }}
           PRE_RELEASES: ${{ inputs.pre_releases }}

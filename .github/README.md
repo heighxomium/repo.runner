@@ -8,7 +8,7 @@ Configure read/publish tokens as repository secrets or grant the selected Action
 
 | Secret | Required | Scope | Workflow / job | Purpose |
 | --- | --- | --- | --- | --- |
-| GH_ORG | For all workflows | All organization repositories | All workflows / jobs | Used to access all repositories in the organization |
+| GH_ORG | For all workflows | All organization repositories | All workflows / jobs | Used to access all repositories in the organization; needs write access to repo.001 for release/tag deletion (`R1_maintenance.yml`) and release publishing + dataset commits (`R1_release.yml`) |
 
 | repo.001 Secret | Required | Scope | Workflow / job | Purpose |
 | --- | --- | --- | --- | --- |
@@ -21,4 +21,3 @@ Configure read/publish tokens as repository secrets or grant the selected Action
 | `R1_SB_PKEY` | For live probes / publish | Repository | `R1_supabase.yml` → `publisher-probe`, `publish` | Client-facing publishable key |
 | `R1_TEST_PASSWORD` | For live probes / publish | Repository | `R1_supabase.yml` → `access-test`, `publish` | Shared password for approved and unapproved test accounts |
 | `R1_TEST_UNAPPROVED_EMAIL` | For `publish` | Repository | `R1_supabase.yml` → `publish` | Unapproved account email for strict delivery sweep |
-| `R1_CLEANUP_TOKEN` | For maintenance | Repository | `R1_maintenance.yml` → `maintenance` | Token with write access to repo.001, used to delete old releases and tags |
