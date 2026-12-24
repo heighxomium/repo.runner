@@ -31,8 +31,8 @@ jobs:
       - name: Re-dispatch R1_release.yml in CI-only mode
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_TYPE: ${{ github.event.repository_dispatch.event_type }}
-          CLIENT_PAYLOAD: ${{ toJson(github.event.repository_dispatch.client_payload) }}
+          EVENT_TYPE: ${{ github.event.action }}
+          CLIENT_PAYLOAD: ${{ toJson(github.event.client_payload) }}
         run: |
           python3 - <<'PY'
           import json
