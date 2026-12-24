@@ -16,7 +16,7 @@ Configure read/publish tokens as repository secrets or grant the selected Action
 
 | Secret | Required | Scope | Workflow / job | Purpose |
 | --- | --- | --- | --- | --- |
-| GH_ORG | For all workflows | All organization repositories | All workflows / jobs | Used to access all repositories in the organization; needs write access to repo.001 for release/tag deletion (`R1_maintenance.yml`) and release publishing + dataset commits (`R1_release.yml`) |
+| GH_ORG | For all workflows | All organization repositories | All workflows / jobs | Used to access all repositories in the organization. |
 
 | repo.001 Secret | Required | Scope | Workflow / job | Purpose |
 | --- | --- | --- | --- | --- |
