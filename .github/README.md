@@ -18,7 +18,7 @@ Configure read/publish tokens as repository secrets or grant the selected Action
 | --- | --- | --- | --- | --- |
 | GH_ORG | For all workflows | All organization repositories | All workflows / jobs | Used to access all repositories in the organization. |
 
-| repo.001 Secret | Required | Scope | Workflow / Job | Brief Purpose |
+| repo.001 Secret | Required | Scope | Workflow / Job | Purpose |
 | --- | --- | --- | --- | --- |
 | `R1_P12` | For publish | Repository | `R1_release.yml` → `build` | Base64-encoded `.p12` upload keystore; if unset, publishing skips and builds debug |
 | `R1_PASS` | With `.p12` | Repository | `R1_release.yml` → `build` | Single password for the `.p12` (PKCS#12 uses one password for both store and key) |
