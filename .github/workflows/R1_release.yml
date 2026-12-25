@@ -883,6 +883,29 @@ jobs:
             --target "$head" \
             "${notes_args[@]}"
 
+      - name: Publish app release metadata
+        continue-on-error: true
+        if: success() && steps.mode.outputs.publish == 'true'
+        env:
+          SB_URL: ${{ secrets.R1_SB_URL }}
+          SB_SKEY: ${{ secrets.R1_SB_SKEY }}
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${SB_SKEY:-}" ] || [ -z "${SB_URL:-}" ]; then
+            echo "::warning::R1_SB_URL and/or R1_SB_SKEY are not configured; skipping app release metadata publishing."
+            exit 0
+          fi
+          apk=$(ls -1 app/build/outputs/apk/release/*.apk | head -1)
+          apk_url="https://github.com/heighxomium/repo.001/releases/download/$VERSION/$(basename "$apk")"
+          python3 -m support.scripts.delivery.publish_app_release \
+            --apk "$apk" \
+            --apk-url "$apk_url" \
+            --version-name "$VERSION" \
+            --version-code "$VERSION_CODE"
+
       # The private data server is the authenticated endpoint the app reads a generation
       # from. Publishing uploads the validated dataset, reads every byte back, commits it
       # and then activates it with a compare-and-swap on the epoch; a failure leaves the
