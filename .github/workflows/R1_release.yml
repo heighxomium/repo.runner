@@ -18,10 +18,12 @@ name: R1 Release
 #   R1_ALIAS, R1_EXPECTED_CERT_SHA256 (optional signer-pin override), R1_SB_URL,
 #   R1_SB_SKEY. The environment variable names the scripts and Gradle read (P12, PASS,
 #   ALIAS, EXPECTED_CERT_SHA256, SB_URL, SB_SKEY) are unchanged.
-# - Publishing targets repo.001 explicitly: `gh release create --repo
-#   heighxomium/repo.001` with GH_TOKEN = GH_ORG, and the assets stage's commits push to
-#   repo.001's origin through the checkout's persisted GH_ORG credentials. The default
-#   GITHUB_TOKEN is never used for writes, so no job needs contents: write.
+# - App releases publish to the public repo.cdn release page (`gh release create --repo
+#   heighxomium/repo.cdn`, tag `r1.<version>`, APK only) with GH_TOKEN = GH_ORG, and the
+#   pointer files are committed to repo.cdn's main through a gh-authenticated clone. The
+#   assets stage's commits still push to repo.001's origin through the checkout's persisted
+#   GH_ORG credentials. The default GITHUB_TOKEN is never used for writes, so no job needs
+#   contents: write.
 #
 # Three stages (a dispatch can run any one of them); publishing is the build job's final steps:
 #
@@ -50,10 +52,10 @@ name: R1 Release
 #                           pull request, main = Kotlin tests + lint on main
 #   [x] pr_number           Only when run_ci = PR: specific PR number to check
 #                           instead of the automatic latest selection (empty)
-#   [x] run_build           build: the debug APK, or the release APK/AAB and the hardening
+#   [x] run_build           build: the debug APK, or the release APK and the hardening
 #                           gate instead when `publish_release` is yes              (checked)
 #   [yes/no] publish_release  build only: its final publish steps (release page on
-#                           repo.001 and private dataset server). It never starts
+#                           repo.cdn and private dataset server). It never starts
 #                           `build`; it runs inside it. (default yes)
 #
 # CI source (`run_ci`): `none` (default) runs no CI stage; `main` runs the `ci`
@@ -613,9 +615,10 @@ jobs:
         run: python3 -m support.scripts.ci.ci_summary >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
-  # Stage 3: build — a debug APK, or a release APK/AAB plus hardening gate and the
-  # publish steps when `publish_release` is yes. The release page entry is created on
-  # repo.001 (not on this runner repository) through the GH_ORG token.
+  # Stage 3: build — a debug APK, or a release APK plus hardening gate and the
+  # publish steps when `publish_release` is yes. The app release is created on the public
+  # repo.cdn (not on this runner repository or repo.001) through the GH_ORG token; the AAB
+  # build is temporarily disabled.
   build:
     name: App build and publish
     needs: [assets, ci]
@@ -737,7 +740,7 @@ jobs:
       # raw job log.
       - name: Build the app
         env:
-          TASKS: ${{ steps.mode.outputs.publish == 'true' && ':app:assembleRelease :app:bundleRelease' || ':app:assembleDebug' }}
+          TASKS: ${{ steps.mode.outputs.publish == 'true' && ':app:assembleRelease' || ':app:assembleDebug' }}
           VERSION: ${{ steps.version.outputs.version }}
           VERSION_CODE: ${{ steps.version.outputs.code }}
           PASS: ${{ secrets.R1_PASS }}
@@ -812,76 +815,79 @@ jobs:
         shell: bash
         run: python3 -m support.scripts.security.hardening_lanes
 
-      # The two uploads, at the end of this same job: the artifacts above are the exact
-      # bytes being published, already hardening-verified, so no second build in a
-      # separate job is needed to prove them. They run only in publish mode (a publish
-      # dispatch) whose build and hardening steps succeeded — `success()` keeps a failed
-      # build from ever reaching them. A failed upload (missing secret, network, a server
-      # error) warns but never fails the run: `continue-on-error` below, so a green build
-      # is never turned red by the publishing tail. The release page step refuses to
-      # publish a commit that already carries a release or a tag (a repeated dispatch
-      # while repo.001 main did not move), and it writes notes for only the commits since
-      # the previous release, so two tags can never carry the same full-history notes.
-      - name: Publish the release page entry
+      # Batch 5: the app release is published to the public repo.cdn release page, never to
+      # repo.001. The release is tagged r1.<version> and carries only the APK (the AAB build
+      # is temporarily disabled). The exact built bytes were already hardening-verified above,
+      # so no second build is needed. The step runs only in publish mode whose build and
+      # hardening steps succeeded; `continue-on-error` keeps a green build from ever turning
+      # red by the publishing tail. Notes cover only the commits since the previous repo.cdn
+      # release (its r1.<version> tag maps back to the repo.001 tag), and a repeated dispatch
+      # of the same version is skipped instead of creating a duplicate release.
+      - name: Publish the app release to repo.cdn
         continue-on-error: true
         if: success() && steps.mode.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GH_ORG }}
           VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
         shell: bash
         run: |
           set -euo pipefail
           apk=$(ls -1 app/build/outputs/apk/release/*.apk | head -1)
-          aab=$(ls -1 app/build/outputs/bundle/release/*.aab | head -1)
-          # The AAB is a store package, not a side-loadable build, so both ship here and
-          # the release page is the one place a version can be downloaded from. The release
-          # belongs to repo.001, not to this runner repository: --repo and the GH_ORG token
-          # target it explicitly, and --target is the checked-out repo.001 commit (HEAD in
-          # the workspace), not this workflow's GITHUB_SHA.
+          tag="r1.$VERSION"
           head=$(git rev-parse HEAD)
 
-          # Never publish the same commit twice: a release or a tag already pointing at
-          # HEAD means this exact build was published before (a repeated dispatch while
-          # repo.001 main did not move), so stop with a warning instead of creating a
-          # duplicate release page carrying the same notes as the previous tag.
-          existing=$(gh api 'repos/heighxomium/repo.001/releases?per_page=100' --jq "[.[] | select(.target_commitish == \"$head\") | .tag_name] | .[0] // empty")
-          if [ -n "$existing" ]; then
-            echo "::warning::Commit $head is already released as $existing; skipping this duplicate publish."
-            exit 0
-          fi
-          existing_tag=$(gh api 'repos/heighxomium/repo.001/git/refs/tags?per_page=100' --jq "[.[] | select(.object.sha == \"$head\") | .ref] | .[0] // empty")
-          if [ -n "$existing_tag" ]; then
-            echo "::warning::Commit $head already carries $existing_tag; skipping this duplicate publish."
+          # Never publish the same version twice: a repeated dispatch while repo.001 main did
+          # not move would otherwise create a duplicate repo.cdn release with the same notes.
+          existing=$(gh api "repos/heighxomium/repo.cdn/releases/tags/$tag" --jq .tag_name 2>/dev/null || true)
+          if [ "$existing" = "$tag" ]; then
+            echo "::warning::repo.cdn already carries $tag; skipping this duplicate publish."
             exit 0
           fi
 
-          # Notes cover only the changes since the previous release: list the commits
-          # between the previous release's target and HEAD through the compare API,
-          # dropping merge-commit lines so each change appears once. With no previous
-          # release, or when the range cannot be read, fall back to --generate-notes.
-          prev=$(gh api 'repos/heighxomium/repo.001/releases?per_page=100' --jq '[.[] | select(.draft == false)] | sort_by(.published_at) | .[-1].target_commitish // empty')
+          # Notes cover only the changes since the previous repo.cdn release: its r1.<version>
+          # tag maps back to the repo.001 tag, so the compare API lists exactly the commits
+          # since that release, dropping merge-commit lines so each change appears once.
           notes_file="$RUNNER_TEMP/release-notes.md"
-          notes_args=(--generate-notes)
+          prev=$(gh api 'repos/heighxomium/repo.cdn/releases?per_page=100' --jq '[.[] | select(.draft == false)] | sort_by(.published_at) | .[-1].tag_name // empty' | sed 's/^r1\.//')
           if [ -n "$prev" ] && [ "$prev" != "$head" ]; then
-            if gh api "repos/heighxomium/repo.001/compare/$prev...$head" --jq '.commits[] | select(.commit.message | split("\n")[0] | startswith("Merge pull request #") | not) | "* " + (.commit.message | split("\n")[0])' > "$notes_file" && [ -s "$notes_file" ]; then
+            if gh api "repos/heighxomium/repo.001/compare/$prev...$head" --jq '.commits[] | select(.commit.message | split("\n")[0] | startswith("Merge pull request #") | not) | "* " + (.commit.message | split("\n")[0])' > "$notes_file.changes" && [ -s "$notes_file.changes" ]; then
               {
                 echo "## What's Changed"
                 echo
-                cat "$notes_file"
+                cat "$notes_file.changes"
                 echo
                 echo "**Full Changelog**: https://github.com/heighxomium/repo.001/compare/$prev...$head"
-              } > "$notes_file.full"
-              notes_args=(--notes-file "$notes_file.full")
+              } > "$notes_file"
             else
-              echo "::warning::Could not list the changes since $prev; falling back to standard generated notes."
+              echo "::warning::Could not list the changes since $prev; using a plain release note."
+              echo "App release $VERSION" > "$notes_file"
             fi
+          else
+            echo "App release $VERSION" > "$notes_file"
           fi
 
-          gh release create "$VERSION" "$apk" "$aab" \
-            --repo heighxomium/repo.001 \
-            --title "$VERSION" \
-            --target "$head" \
-            "${notes_args[@]}"
+          gh release create "$tag" "$apk" \
+            --repo heighxomium/repo.cdn \
+            --title "$tag" \
+            --notes-file "$notes_file"
+
+          # Commit the pointer files to repo.cdn main: the details file the app reads and the
+          # human-facing app/link/tag/notes files. The script replaces releases/repo.001/ in
+          # one confined step; the single commit below is the only write, so a failure before
+          # the push leaves repo.cdn main untouched.
+          gh repo clone heighxomium/repo.cdn "$RUNNER_TEMP/repo.cdn" -- --depth 1
+          gh auth setup-git
+          CDN_REPO_PATH="$RUNNER_TEMP/repo.cdn" \
+          APK_PATH="$apk" \
+          VERSION="$VERSION" \
+          VERSION_CODE="$VERSION_CODE" \
+          RELEASE_NOTES_FILE="$notes_file" \
+            python3 -m support.scripts.delivery.publish_cdn_release \
+            > "$RUNNER_TEMP/cdn-commit-message.txt"
+          git -C "$RUNNER_TEMP/repo.cdn" add releases/repo.001
+          git -C "$RUNNER_TEMP/repo.cdn" commit -m "$(cat "$RUNNER_TEMP/cdn-commit-message.txt")"
+          git -C "$RUNNER_TEMP/repo.cdn" push origin main
 
       # The private data server is the authenticated endpoint the app reads a generation
       # from. Publishing uploads the validated dataset, reads every byte back, commits it
