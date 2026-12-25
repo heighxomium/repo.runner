@@ -821,8 +821,8 @@ jobs:
       # so no second build is needed. The step runs only in publish mode whose build and
       # hardening steps succeeded; `continue-on-error` keeps a green build from ever turning
       # red by the publishing tail. Notes cover only the commits since the previous repo.cdn
-      # release (its r1.<version> tag maps back to the repo.001 tag), and a repeated dispatch
-      # of the same version is skipped instead of creating a duplicate release.
+      # release (its r1.<version> tag maps back to the repo.001 tag); a repeated dispatch of
+      # the same version reuses the existing release and refreshes the pointer files.
       - name: Publish the app release to repo.cdn
         continue-on-error: true
         if: success() && steps.mode.outputs.publish == 'true'
@@ -838,12 +838,8 @@ jobs:
           head=$(git rev-parse HEAD)
 
           # Never publish the same version twice: a repeated dispatch while repo.001 main did
-          # not move would otherwise create a duplicate repo.cdn release with the same notes.
+          # not move reuses the existing repo.cdn release instead of creating a duplicate.
           existing=$(gh api "repos/heighxomium/repo.cdn/releases/tags/$tag" --jq .tag_name 2>/dev/null || true)
-          if [ "$existing" = "$tag" ]; then
-            echo "::warning::repo.cdn already carries $tag; skipping this duplicate publish."
-            exit 0
-          fi
 
           # Notes cover only the changes since the previous repo.cdn release: its r1.<version>
           # tag maps back to the repo.001 tag, so the compare API lists exactly the commits
@@ -867,10 +863,14 @@ jobs:
             echo "App release $VERSION" > "$notes_file"
           fi
 
-          gh release create "$tag" "$apk" \
-            --repo heighxomium/repo.cdn \
-            --title "$tag" \
-            --notes-file "$notes_file"
+          if [ "$existing" = "$tag" ]; then
+            echo "::warning::repo.cdn already carries $tag; reusing the existing release."
+          else
+            gh release create "$tag" "$apk" \
+              --repo heighxomium/repo.cdn \
+              --title "$tag" \
+              --notes-file "$notes_file"
+          fi
 
           # Commit the pointer files to repo.cdn main: the details file the app reads and the
           # human-facing app/link/tag/notes files. The script replaces releases/repo.001/ in
@@ -878,6 +878,8 @@ jobs:
           # the push leaves repo.cdn main untouched.
           gh repo clone heighxomium/repo.cdn "$RUNNER_TEMP/repo.cdn" -- --depth 1
           gh auth setup-git
+          git -C "$RUNNER_TEMP/repo.cdn" config user.name "github-actions[bot]"
+          git -C "$RUNNER_TEMP/repo.cdn" config user.email "github-actions[bot]@users.noreply.github.com"
           CDN_REPO_PATH="$RUNNER_TEMP/repo.cdn" \
           APK_PATH="$apk" \
           VERSION="$VERSION" \
@@ -886,8 +888,12 @@ jobs:
             python3 -m support.scripts.delivery.publish_cdn_release \
             > "$RUNNER_TEMP/cdn-commit-message.txt"
           git -C "$RUNNER_TEMP/repo.cdn" add releases/repo.001
-          git -C "$RUNNER_TEMP/repo.cdn" commit -m "$(cat "$RUNNER_TEMP/cdn-commit-message.txt")"
-          git -C "$RUNNER_TEMP/repo.cdn" push origin main
+          if git -C "$RUNNER_TEMP/repo.cdn" diff --cached --quiet; then
+            echo "Pointer files already up to date; nothing to commit."
+          else
+            git -C "$RUNNER_TEMP/repo.cdn" commit -m "$(cat "$RUNNER_TEMP/cdn-commit-message.txt")"
+            git -C "$RUNNER_TEMP/repo.cdn" push origin main
+          fi
 
       # The private data server is the authenticated endpoint the app reads a generation
       # from. Publishing uploads the validated dataset, reads every byte back, commits it
