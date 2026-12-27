@@ -811,20 +811,19 @@ jobs:
       # that case: a debug or downgraded build has no release APK to verify, and the step
       # must not turn "nothing to check" into a red build.
       - name: Verify the hardening lanes on the release APK
+        id: hardening
         if: steps.mode.outputs.publish == 'true'
         shell: bash
         run: python3 -m support.scripts.security.hardening_lanes
 
-      # Batch 5: the app release is published to the public repo.cdn release page, never to
-      # repo.001. The release is tagged r1.<version> and carries only the APK (the AAB build
-      # is temporarily disabled). The exact built bytes were already hardening-verified above,
-      # so no second build is needed. The step runs only in publish mode whose build and
-      # hardening steps succeeded; `continue-on-error` keeps a green build from ever turning
-      # red by the publishing tail. Notes cover only the commits since the previous repo.cdn
-      # release (its r1.<version> tag maps back to the repo.001 tag); a repeated dispatch of
-      # the same version reuses the existing release and refreshes the pointer files.
+      # The app release is published to the public repo.cdn release page, never to repo.001,
+      # tagged r1.<version> with only the APK (the AAB build is temporarily disabled). Release
+      # notes compare the source SHA recorded by the previous release (repo.cdn
+      # releases/repo.001/source/) with the commit built here; repo.001 has no tags. An invalid
+      # record or API error fails the job before anything is created; a missing record or empty
+      # comparison publishes a flagged note. A re-run for an existing tag reuses its APK, notes
+      # and recorded SHA. Contract and recovery: repo.001 support/docs/main/pipeline.md §4.1.
       - name: Publish the app release to repo.cdn
-        continue-on-error: true
         if: success() && steps.mode.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GH_ORG }}
@@ -836,36 +835,29 @@ jobs:
           apk=$(ls -1 app/build/outputs/apk/release/*.apk | head -1)
           tag="r1.$VERSION"
           head=$(git rev-parse HEAD)
-
-          # Never publish the same version twice: a repeated dispatch while repo.001 main did
-          # not move reuses the existing repo.cdn release instead of creating a duplicate.
-          existing=$(gh api "repos/heighxomium/repo.cdn/releases/tags/$tag" --jq .tag_name 2>/dev/null || true)
-
-          # Notes cover only the changes since the previous repo.cdn release: its r1.<version>
-          # tag maps back to the repo.001 tag, so the compare API lists exactly the commits
-          # since that release, dropping merge-commit lines so each change appears once.
           notes_file="$RUNNER_TEMP/release-notes.md"
-          prev=$(gh api 'repos/heighxomium/repo.cdn/releases?per_page=100' --jq '[.[] | select(.draft == false)] | sort_by(.published_at) | .[-1].tag_name // empty' | sed 's/^r1\.//')
-          if [ -n "$prev" ] && [ "$prev" != "$head" ]; then
-            if gh api "repos/heighxomium/repo.001/compare/$prev...$head" --jq '.commits[] | select(.commit.message | split("\n")[0] | startswith("Merge pull request #") | not) | "* " + (.commit.message | split("\n")[0])' > "$notes_file.changes" && [ -s "$notes_file.changes" ]; then
-              {
-                echo "## What's Changed"
-                echo
-                cat "$notes_file.changes"
-                echo
-                echo "**Full Changelog**: https://github.com/heighxomium/repo.001/compare/$prev...$head"
-              } > "$notes_file"
-            else
-              echo "::warning::Could not list the changes since $prev; using a plain release note."
-              echo "App release $VERSION" > "$notes_file"
-            fi
-          else
-            echo "App release $VERSION" > "$notes_file"
-          fi
 
+          gh auth setup-git
+          gh repo clone heighxomium/repo.cdn "$RUNNER_TEMP/repo.cdn" -- --depth 1
+
+          # Never publish the same version twice: a re-run reuses the existing release, and
+          # the pointer files must describe its APK and source commit, not this rebuild.
+          existing=$(gh api "repos/heighxomium/repo.cdn/releases/tags/$tag" --jq .tag_name 2>/dev/null || true)
           if [ "$existing" = "$tag" ]; then
             echo "::warning::repo.cdn already carries $tag; reusing the existing release."
+            gh release view "$tag" --repo heighxomium/repo.cdn --json body --jq .body > "$notes_file"
+            head=$(sed -nE 's/^Source commit: ([0-9a-f]{40}).*/\1/p' "$notes_file" | tail -n 1)
+            if [ -z "$head" ]; then
+              echo "::error::Existing release $tag records no source commit."
+              exit 1
+            fi
+            gh release download "$tag" --repo heighxomium/repo.cdn --pattern '*.apk' --dir "$RUNNER_TEMP/released"
+            apk=$(ls -1 "$RUNNER_TEMP"/released/*.apk | head -1)
           else
+            CDN_REPO_PATH="$RUNNER_TEMP/repo.cdn" \
+            SOURCE_SHA="$head" \
+            RELEASE_NOTES_FILE="$notes_file" \
+              python3 -m support.scripts.delivery.release_notes
             gh release create "$tag" "$apk" \
               --repo heighxomium/repo.cdn \
               --title "$tag" \
@@ -876,14 +868,13 @@ jobs:
           # human-facing app/link/tag/notes files. The script replaces releases/repo.001/ in
           # one confined step; the single commit below is the only write, so a failure before
           # the push leaves repo.cdn main untouched.
-          gh repo clone heighxomium/repo.cdn "$RUNNER_TEMP/repo.cdn" -- --depth 1
-          gh auth setup-git
           git -C "$RUNNER_TEMP/repo.cdn" config user.name "github-actions[bot]"
           git -C "$RUNNER_TEMP/repo.cdn" config user.email "github-actions[bot]@users.noreply.github.com"
           CDN_REPO_PATH="$RUNNER_TEMP/repo.cdn" \
           APK_PATH="$apk" \
           VERSION="$VERSION" \
           VERSION_CODE="$VERSION_CODE" \
+          SOURCE_SHA="$head" \
           RELEASE_NOTES_FILE="$notes_file" \
             python3 -m support.scripts.delivery.publish_cdn_release \
             > "$RUNNER_TEMP/cdn-commit-message.txt"
@@ -902,7 +893,8 @@ jobs:
       # their values come from the R1_-prefixed secrets.
       - name: Publish the dataset generation to the private data server
         continue-on-error: true
-        if: success() && steps.mode.outputs.publish == 'true'
+        # A failed release page fails the job but does not hold back the dataset.
+        if: ${{ !cancelled() && steps.hardening.outcome == 'success' }}
         env:
           SB_URL: ${{ secrets.R1_SB_URL }}
           SB_SKEY: ${{ secrets.R1_SB_SKEY }}
