@@ -10,6 +10,10 @@ Here's the repository list and their description.
 | --- | --- | --- |
 | repo.001 | R1 | MLBB Plus |
 
+## Supabase migrations
+
+Follow the [Supabase database migration and rollback policy](DATABASE_MIGRATIONS.md) for every schema change. Each new migration must include a sibling `.rollback.md` plan. Applied migrations are immutable; production corrections ship as new compensating migrations.
+
 ## Required secrets
 
 Configure read/publish tokens as repository secrets or grant the selected Actions environment access to them.
