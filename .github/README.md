@@ -25,7 +25,8 @@ Configure read/publish tokens as repository secrets or grant the selected Action
 | `R1_ALIAS` | With `.p12` | Repository | `R1_release.yml` → `build` | Signing key alias inside the `.p12` |
 | `R1_EXPECTED_CERT_SHA256` | Optional | Repository | `R1_release.yml` → `build` | Explicit installed-signer SHA-256 pin; if unset, the pin is derived from the upload keystore |
 | `R1_SB_URL` | For backend / publish | Repository | `R1_release.yml` → `build`; `R1_supabase.yml` → `function-drift`, `publish`, `cleanup-test`, `retention` | Supabase project origin URL |
-| `R1_SB_SKEY` | For backend / publish | Repository | `R1_release.yml` → `build`; `R1_supabase.yml` → `function-drift`, `publisher-probe`, `publish`, `cleanup-test`, `retention` | Elevated server-side key, never bundle in app |
+| `R1_SB_SKEY` | For backend / publish | Repository | `R1_release.yml` → `build`; `R1_supabase.yml` → `publisher-probe`, `publish`, `cleanup-test`, `retention` | Elevated server-side key, never bundle in app |
+| `R1_SB_OAUTH_KEY` | For `function-drift` | Repository | `R1_supabase.yml` → `function-drift` | Supabase OAuth personal access token (`sbp_...`); required because the Management API does not accept Data API keys |
 | `R1_SB_PKEY` | For live probes / publish | Repository | `R1_supabase.yml` → `publisher-probe`, `publish` | Client-facing publishable key |
 | `R1_TEST_PASSWORD` | For live probes / publish | Repository | `R1_supabase.yml` → `access-test`, `publish` | Shared password for approved and unapproved test accounts |
 | `R1_TEST_UNAPPROVED_EMAIL` | For `publish` | Repository | `R1_supabase.yml` → `publish` | Unapproved account email for strict delivery sweep |

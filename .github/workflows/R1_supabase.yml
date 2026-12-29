@@ -170,7 +170,7 @@ jobs:
       - name: Compare the deployed function with this checkout
         env:
           SB_URL: ${{ secrets.R1_SB_URL }}
-          SB_SKEY: ${{ secrets.R1_SB_SKEY }}
+          SB_SKEY: ${{ secrets.R1_SB_OAUTH_KEY }}
         run: |
           set +e
           output=$(python3 -m support.scripts.delivery.deploy_private_dataset 2>&1)
