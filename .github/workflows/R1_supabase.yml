@@ -5,7 +5,7 @@ name: R1 Supabase
 #
 # One workflow for everything that touches the hosted backend:
 #
-#   edge-tests       the Edge Functions' Node tests, then a rebuild of the deployed esbuild
+#   edge-tests       the Edge Functions' Deno tests, then a rebuild of the deployed esbuild
 #                    bundle and a byte-for-byte repeat, so a source edit that was never
 #                    bundled fails instead of shipping a function without the change
 #   function-drift   the same rebuild compared with the *live* function body, byte for byte,
