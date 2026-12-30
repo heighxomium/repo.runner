@@ -351,7 +351,7 @@ jobs:
       # raw job log.
       - name: Unit tests and lint
         env:
-          TASKS: ":app:testDebugUnitTest :app:lintDebug"
+          TASKS: ":mlbb:testDebugUnitTest :mlbb:lintDebug"
         run: |
           set -o pipefail
           # `if` is errexit-exempt (this script runs under bash -e), so a failing
@@ -590,7 +590,7 @@ jobs:
 
       - name: Unit tests and lint
         env:
-          TASKS: ":app:testDebugUnitTest :app:lintDebug"
+          TASKS: ":mlbb:testDebugUnitTest :mlbb:lintDebug"
         run: |
           set -o pipefail
           # `if` is errexit-exempt (this script runs under bash -e), so a failing
@@ -740,7 +740,7 @@ jobs:
       # raw job log.
       - name: Build the app
         env:
-          TASKS: ${{ steps.mode.outputs.publish == 'true' && ':app:assembleRelease' || ':app:assembleDebug' }}
+          TASKS: ${{ steps.mode.outputs.publish == 'true' && ':mlbb:assembleRelease' || ':mlbb:assembleDebug' }}
           VERSION: ${{ steps.version.outputs.version }}
           VERSION_CODE: ${{ steps.version.outputs.code }}
           PASS: ${{ secrets.R1_PASS }}
