@@ -278,11 +278,11 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           # The icons and wallpapers directories appear only after the first successful
           # image stage; create them so `git add` never errors on the allow-list below.
-          mkdir -p app/src/main/assets/icons \
-                   app/src/main/assets/heroes/wallpapers
-          git add -- app/src/main/assets/icons \
-                    app/src/main/assets/items/portraits \
-                    app/src/main/assets/heroes/wallpapers
+          mkdir -p mlbb/src/main/assets/icons \
+                   mlbb/src/main/assets/heroes/wallpapers
+          git add -- mlbb/src/main/assets/icons \
+                    mlbb/src/main/assets/items/portraits \
+                    mlbb/src/main/assets/heroes/wallpapers
           if git diff --cached --quiet; then
             echo "The generated image datasets are unchanged; nothing to commit."
           else
@@ -293,14 +293,14 @@ jobs:
       - name: Commit validated dataset directly to main
         run: |
           set -euo pipefail
-          git add -- app/src/main/assets/integrity \
-                    app/src/main/assets/heroes/ranking.json \
-                    app/src/main/assets/heroes/skills.json \
-                    app/src/main/assets/heroes/synergies.json \
-                    app/src/main/assets/heroes/academy.json \
-                    app/src/main/assets/academy/reference.json \
-                    app/src/main/assets/academy/equipment.json \
-                    app/src/main/assets/items/buildpath.json
+          git add -- mlbb/src/main/assets/integrity \
+                    mlbb/src/main/assets/heroes/ranking.json \
+                    mlbb/src/main/assets/heroes/skills.json \
+                    mlbb/src/main/assets/heroes/synergies.json \
+                    mlbb/src/main/assets/heroes/academy.json \
+                    mlbb/src/main/assets/academy/reference.json \
+                    mlbb/src/main/assets/academy/equipment.json \
+                    mlbb/src/main/assets/items/buildpath.json
           if git diff --cached --quiet; then
             echo "The generated dataset is unchanged; nothing to commit."
             exit 0
@@ -368,7 +368,7 @@ jobs:
           import glob
           import xml.etree.ElementTree as ET
 
-          for report in glob.glob("app/build/test-results/testDebugUnitTest/*.xml"):
+          for report in glob.glob("mlbb/build/test-results/testDebugUnitTest/*.xml"):
               for case in ET.parse(report).getroot().iter("testcase"):
                   for failure in list(case.iter("failure")) + list(case.iter("error")):
                       detail = "\n".join(part for part in (failure.get("message"), failure.text) if part).strip().splitlines()
@@ -685,7 +685,7 @@ jobs:
         if: steps.mode.outputs.publish == 'true'
         uses: ./.github/actions/release-version
 
-      # The committed keystore in app/keystore/ is the public TEST key: it proves a build
+      # The committed keystore in mlbb/keystore/ is the public TEST key: it proves a build
       # verifies, and nothing more. A publishable build needs the real upload key, which
       # lives in this repository as R1_P12. This step materialises it from the secret and
       # exports P12_PATH for Gradle. On a publish run the mode step above has already
@@ -767,7 +767,7 @@ jobs:
           import glob
           import xml.etree.ElementTree as ET
 
-          for report in glob.glob("app/build/test-results/testDebugUnitTest/*.xml"):
+          for report in glob.glob("mlbb/build/test-results/testDebugUnitTest/*.xml"):
               for case in ET.parse(report).getroot().iter("testcase"):
                   for failure in list(case.iter("failure")) + list(case.iter("error")):
                       detail = "\n".join(part for part in (failure.get("message"), failure.text) if part).strip().splitlines()
@@ -832,7 +832,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          apk=$(ls -1 app/build/outputs/apk/release/*.apk | head -1)
+          apk=$(ls -1 mlbb/build/outputs/apk/release/*.apk | head -1)
           tag="r1.$VERSION"
           head=$(git rev-parse HEAD)
           notes_file="$RUNNER_TEMP/release-notes.md"
